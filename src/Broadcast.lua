@@ -804,10 +804,11 @@ function Broadcast:profileFresh(guid)
 	return ns.cache:fresh(guid) or self:heldSuppressed(guid)
 end
 
---- Queue a request for `guid`'s profile. No-op when the subject's data is
---- fresh, the subject is pending or queued, or it is on cooldown.
+--- Queue a request for `guid`'s profile. No-op while OOC (unless
+--- `/frp iccheck` is off), or when the subject's data is fresh, the
+--- subject is pending or queued, or it is on cooldown.
 function Broadcast:requestProfile(guid, unitID)
-	if not guid or Util.commsRestricted() then
+	if not guid or Util.commsRestricted() or not playerIC() then
 		return
 	end
 	if self:profileFresh(guid)
