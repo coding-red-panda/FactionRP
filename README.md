@@ -50,8 +50,8 @@ When a player is "selected" (mouseover or target), two things can happen:
   no unitID resolution, no REQ scheduling, no hover countdown. The countdown
   only arms after `MOUSEOVER_REQ_DELAY` of sustained hover, and cancels
   mid-hover if the profile lands through another exchange. Pulls only run
-  while the player is in character: requested while out of character,
-  entries queue and drain on going IC (`/frp iccheck` disables the gate).
+  while the player is in character: requested while out of character, they
+  are skipped rather than queued (`/frp iccheck` disables the gate).
   The tooltip shows the request
   state: "Requesting profile in Ns", "Please wait... N%" while a serve is
   in flight, "No response. Try again in Ns" after a failed pull, or "Go
@@ -393,8 +393,8 @@ Running the base command with no (or an unrecognised) sub-command prints the usa
   (default 10); `census` counts the suspect internal tables (queues, cache,
   reassembly buffers, roster maps, memos).
 * `/factionrp iccheck [on|off]` — Toggle the in-character requirement for
-  profile and About pulls. On by default: while out of character requests
-  queue and drain on going IC. Off lets them run regardless. Persisted.
+  profile and About pulls. On by default: requests made while out of
+  character are skipped. Off lets them run regardless. Persisted.
 
 ### Debug Mode
 

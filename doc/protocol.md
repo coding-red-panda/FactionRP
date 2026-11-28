@@ -318,8 +318,8 @@ the goal, awareness is.
 Profiles move on demand. A pull is triggered when the user mouseovers or
 targets an opposite-faction player whose profile we do not hold fresh.
 Pulls only run while the player is in character — requested while out of
-character, entries sit in the queue and drain on going IC, and the
-tooltip indicator explains the gate. The gate is user-toggleable:
+character they are skipped rather than queued, and the tooltip indicator
+explains the gate. The gate is user-toggleable:
 `/frp iccheck off` (persisted in `FactionRPDB.icCheck`) lets pulls run
 while OOC. Requests are **serial**: at most
 one subject is in flight, and each subject is tried against exactly one

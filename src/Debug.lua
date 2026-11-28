@@ -474,7 +474,7 @@ ns.RegisterCommand("iccheck", function(arg)
 	end
 	ns.Print(("IC check %s: pulls %s while out of character"):format(
 		flagText(ns.db.icCheck ~= false),
-		ns.db.icCheck ~= false and "queue" or "run"))
+		ns.db.icCheck ~= false and "are skipped" or "run"))
 end, "Toggle requiring IC for profile pulls (on by default)")
 
 -- /factionrp selfx -----------------------------------------------------------
