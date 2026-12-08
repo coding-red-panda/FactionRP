@@ -9,7 +9,8 @@
 
 ### Changed
 - You now have to be IC to pull profile data with FRP. You do not have to
-  be IC to serve it. `/frp iccheck` toggles the check (on by default) if
+  be IC to serve it. Requests made while OOC are skipped rather than
+  queued. `/frp iccheck` toggles the check (on by default) if
   you'd rather pull while OOC.
 - Data legs are now participant-bound, so we no longer accept subject data from randos
   who didn't engage with us. Previously, as long as subject envelope was sane,
