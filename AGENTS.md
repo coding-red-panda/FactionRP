@@ -10,7 +10,8 @@ defines the load order.
 - Generally don't existence check anything unless it's intended to fail gracefully. (it makes debugging harder)
 - We have self-tests that use the live pipeline for protocol tests. These are generally reliable indicators
   for whether something will work in a live env. Use them.
-  (`src/Debug.lua`: `/frp selfx [gen]`, `/frp selfabout`, `/frp codec`, `/frp echotest`)
+  (`src/Debug.lua`: `/frp selfx [gen]`, `/frp selfabout`, `/frp codec`,
+  `/frp echotest`, `/frp seentest`)
 - Protocol is a sensitive area. FRP does a gigajillion checks everywhere to keep malformed envelopes treated sanely,
   BUT this is still an area prone to breakage from haphazard churn. Prefer treating protocol changes as last resort.
 - PRs to release versions should be opened targeting `x.y.z-dev-branch`, which is convention.

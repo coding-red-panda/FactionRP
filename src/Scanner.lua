@@ -430,6 +430,13 @@ function Scanner:share(adapter, unitID, guid)
 		return
 	end
 
+	-- profileMeta reads the register without copying sections, so an
+	-- unchanged copy skips the extract entirely.
+	local meta = adapter:profileMeta(unitID)
+	if meta and self.lastSharedVersion[unitID] == meta.cv then
+		return
+	end
+
 	local profile = adapter:extract(unitID)
 	if not profile then
 		return

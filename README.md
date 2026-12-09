@@ -386,8 +386,15 @@ Running the base command with no (or an unrecognised) sub-command prints the usa
   `errors`, `queue`, `last [n]`; `reset` zeroes everything.
 * `/factionrp codec` — Verify the wire codec against known-answer vectors
   produced by the previous implementation (raw-deflate format, channel
-  escape byte-identity, pre-change payload decode, round-trip). PASS on all
-  checks is required before shipping codec changes.
+  escape byte-identity, pre-change payload decode, round-trip, payload
+  validation). PASS on all checks is required before shipping codec
+  changes.
+* `/factionrp seentest [records]` — Self-test the db.seen cap end-to-end on
+  synthetic records: create-path eviction (including the real noteSeen
+  create path at cap), sweep trim, and the sweep pass trigger. db.seen is
+  never touched; phases run in separate frames and are timed separately,
+  so a hitch is attributable to the generator vs the cap. Default count is
+  SEEN_CAP+500, clamped at 10x SEEN_CAP.
 * `/factionrp mem` — Show live addon memory after a forced garbage collection
   and counter refresh. `churn [n]` samples the allocation rate over n seconds
   (default 10); `census` counts the suspect internal tables (queues, cache,
@@ -405,7 +412,7 @@ debugging can be targeted, or everything can be enabled at once with
 The categories:
 
 * `receive` — a message is received, including sender GUID
-* `cache` — a profile is stored or refreshed in the cache
+* `cache` — a profile is stored or refreshed in the cache, and seen-cap evictions
 * `queue` — a received RP-AddOn profile is queued for re-publication, or skipped
 * `fanout` — the REQ contact pick (medium + target; see also
   `/frp relays`)
