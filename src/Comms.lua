@@ -117,19 +117,13 @@ function Comms:start()
 		self:onWhisperError(message)
 	end)
 
-	-- Every presence event refreshes the account memo, but only an account
-	-- coming online re-opens probing; INFO_CHANGED/FRIENDLIST_UPDATE fire
-	-- on zone churn and would resurrect ignored accounts before their TTL.
-	local function onFriendPresence()
-		self.bnetAcctMemo.at = 0
-	end
 	-- A friend coming online earns a fresh probe slate on just their WoW
-	-- game account — one login must not un-ignore everyone else. The event
-	-- carries friendId (a bnet account id); resolve it to the online
-	-- gameAccountID. Unresolvable lookups leave ignores alone — the TTL
-	-- decay path still applies.
+	-- game account, so one login must not un-ignore everyone else. The
+	-- event carries friendId (a bnet account id); resolve it to the online
+	-- gameAccountID. Unresolvable lookups leave ignores alone, the TTL
+	-- decay path still applies. The account memo is TTL-governed only
+	-- (bnetAccounts); presence events do not invalidate it.
 	local function onFriendOnline(_, friendId)
-		self.bnetAcctMemo.at = 0
 		local ok, info = pcall(C_BattleNet.GetAccountInfoByID, friendId)
 		local acct = ok and ns.Util.fieldsUsable(info, "gameAccountInfo")
 			and info.gameAccountInfo or nil
@@ -142,8 +136,6 @@ function Comms:start()
 		end
 	end
 	ns.RegisterEvent("BN_FRIEND_ACCOUNT_ONLINE", onFriendOnline)
-	ns.RegisterEvent("BN_FRIEND_INFO_CHANGED", onFriendPresence)
-	ns.RegisterEvent("FRIENDLIST_UPDATE", onFriendPresence)
 	ns.RegisterEvent("BN_DISCONNECTED", function()
 		for id in pairs(self.bnetPeers) do
 			self.bnetPeers[id] = nil
@@ -842,7 +834,8 @@ function Comms:eachBNetGameAccount(callback)
 end
 
 --- Online WoW Battle.net game account ids, memoized for C.BNET_MEMO
---- seconds; enumeration allocates client tables per account.
+--- seconds; enumeration allocates client tables per account. Refreshed
+--- by TTL expiry and BN_DISCONNECTED only.
 --- @return table List of gameAccountIDs (do not mutate, shared reference).
 function Comms:bnetAccounts()
 	local memo = self.bnetAcctMemo

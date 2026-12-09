@@ -54,6 +54,10 @@
 
 ### Bug Fixes
 - Fixed issue where progress bar didn't progress on about button.
+- Fixed Battle.net presence churn (zone changes, status updates) forcing
+  full account-list re-enumeration at the probe-tick cadence. The
+  online-account memo is now governed by its TTL alone; only
+  `BN_DISCONNECTED` clears it early.
 - Inbound profile payloads are now size-bounded before deserialization,
   matching the bound the About exchange already applied.
 - A fault in one event handler no longer suppresses the other handlers
