@@ -127,6 +127,13 @@ still counted in inbound byte stats, it just never reaches the assembler.
 - **Data envelopes**: `data` is the dialect-serialized, deflate-compressed,
   NUL-escaped profile table `{ profileID, sections, clientInfo }` —
   native `C_EncodingUtil` CBOR under dialect 6.
+  The decompressed payload is size-checked before deserialization
+  (`PROFILE_MAX_RAW`): the chunk cap bounds compressed bytes only, and
+  deflate expansion is unbounded — ~100 MB of zeros inflates from ~97 KB,
+  so a hostile leg under the chunk cap can force a ~100 MB inflate before
+  the check rejects it. The client API has no bounded or streaming
+  inflate, so that residual is accepted. Servers apply the same bound
+  before serving and refuse rather than queue a guaranteed reject.
 - **Control envelopes**: `subject` is `_frp`; `data` is plain text
   `FRP1 <verb> <args>` per the negotiated dialect's verb schema.
 
@@ -607,6 +614,14 @@ re-enter after a restart once a fresher copy has landed.
   which can bypass observable events), and a record whose register-bound
   profileID has changed re-anchors `at` to the register's stamp — the
   subject switched profiles, so the old lineage's floor is released.
+- Records cap at `SEEN_CAP`: overflow evicts the lowest-claim record, on
+  the create path and from the sweep when a pass counts the table over cap
+  (self-corrects a table persisted past the cap). A pathological flood
+  cannot grow the table without bound; normal growth stays bounded by the
+  register sweep above. The sweep is not hitch-free: the key snapshot and
+  the over-cap trim each run O(n) in one frame, and the create-path cap
+  check scans the table per new record while at cap — bounded costs that
+  only matter for tables far above the cap.
 - Ordering is timestamp-only. A profileID is compared for *equality* (REQ
   suppression, sweep re-anchor), never for freshness: TRP3 mints IDs
   locally with no shared ordering, and a stale copy carrying an unfamiliar

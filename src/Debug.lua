@@ -61,6 +61,10 @@ local function logPeer(text)
 	ns.Print("|cff66ccff[peers]|r " .. text)
 end
 
+local function logSeen(text)
+	ns.Print("|cff33ff66[seen]|r " .. tostring(text))
+end
+
 local function logAbout(event, requestID, detail)
 --  tracing the "about" exchange
 	ns.Print("|cff66ccff[about]|r " .. tostring(event)
@@ -72,6 +76,7 @@ end
 local HOOKS = {
 	debugReceive   = { "receive",   logReceive },
 	debugStore     = { "cache",     logStore },
+	debugSeen      = { "cache",     logSeen },
 	debugReceived  = { "queue",     logReceived },
 	debugSkip      = { "queue",     logSkip },
 	debugFanout    = { "fanout",    logFanout },
@@ -423,9 +428,282 @@ ns.RegisterCommand("codec", function()
 	check("about verbs absent from dialect 5",
 		dial.buildCtlData("AQ", { id = "a", unitID = "u", pid = "p" }, 5) == nil)
 
+	-- Inbound payload validation: the adapter gate rejects malformed
+	-- shapes before the cache or register sees them.
+	local trp3 = ns.getAdapter(C.SOURCE.TRP3)
+	local function checkData(name, payload, expect)
+		local ok, reason = trp3:validateData(payload)
+		check(name, ok == expect, reason)
+	end
+	checkData("valid payload accepted", {
+		profileID = "selftest",
+		sections = {
+			characteristics = { v = 1 },
+			character = { v = 2 },
+			misc = { v = 3 },
+		},
+		clientInfo = { client = "Total RP 3", clientVersion = "5.4.3", msp = false },
+	}, true)
+	checkData("numeric sections rejected", { profileID = "p", sections = 5 }, false)
+	checkData("string section rejected",
+		{ profileID = "p", sections = { characteristics = "x" } }, false)
+	checkData("string section version rejected",
+		{ profileID = "p", sections = { character = { v = "x" } } }, false)
+	checkData("numeric profileID rejected", { profileID = 5, sections = {} }, false)
+	checkData("table clientInfo field rejected",
+		{ profileID = "p", sections = {}, clientInfo = { isTrial = {} } }, false)
+
 	ns.Print(all and "codec selftest: all checks passed"
 		or "|cffff5555codec selftest: FAILURES - do not ship|r")
-end, "Verify the wire codec against LibDeflate known-answer vectors")
+end, "Verify the wire codec and payload validation against known-answer vectors")
+
+-- /factionrp seentest [records] ---------------------------------------------
+--
+-- Exercises the db.seen cap on synthetic records only: create-path
+-- eviction, sweep trim, and the sweep pass trigger. db.seen is never
+-- touched; phase design and guarantees are documented in the README.
+
+local seentestRun = nil
+
+local function seentestCount(t)
+	local n = 0
+	for _ in pairs(t) do
+		n = n + 1
+	end
+	return n
+end
+
+--- Same-frame db.seen size snapshot for no-touch assertions. Nothing else
+--- runs between the snapshot and the check, so any delta is the test's.
+local function seentestLiveCount()
+	return ns.db and ns.db.seen and seentestCount(ns.db.seen) or 0
+end
+
+--- Synthetic record i carries at = i, so eviction victims (lowest claim)
+--- are deterministic and assertable.
+local function seentestBuild(n)
+	local t = {}
+	for i = 1, n do
+		t["Player-" .. i .. "-SEENTEST"] = { at = i }
+	end
+	return t
+end
+
+local function seentestMinAt(t)
+	local m = math.huge
+	for _, rec in pairs(t) do
+		if rec.at < m then
+			m = rec.at
+		end
+	end
+	return m
+end
+
+local function seentestCheck(run, ok, msg)
+	if not ok then
+		run.fails[#run.fails + 1] = msg
+		ns.Print("|cffff5555seentest FAIL:|r " .. msg)
+	end
+end
+
+local function seentestSummary(run)
+	local seen = ns.db and ns.db.seen
+	local dbSeenAfter = seen and seentestCount(seen) or 0
+	-- The test's fingerprint must never appear in live state. Count deltas
+	-- are informational: live stores and sweep reconciliation are legit.
+	seentestCheck(run, not (seen and seen["Player-NEW-SEENTEST"]),
+		"test records leaked into db.seen")
+	seentestCheck(run, not ns.cache:sweepTestBusy(), "sweep test override leaked")
+	ns.Print(("seentest: db.seen guard: %d after / %d before (delta = live stores and sweep reconciliation)"):format(
+		dbSeenAfter, run.dbSeenBefore))
+	if #run.fails > 0 then
+		ns.Print(("seentest: %d failure(s)"):format(#run.fails))
+	elseif run.sweepSkip then
+		ns.Print(("seentest: INCONCLUSIVE (sweep phase skipped: %s); synthetic phases passed"):format(
+			run.sweepSkip))
+	else
+		ns.Print("|cff33ff66seentest: PASS|r (db.seen untouched, eviction verified on synthetic records)")
+	end
+end
+
+ns.RegisterCommand("seentest", function(arg)
+	if seentestRun then
+		ns.Print("seentest already running")
+		return
+	end
+	if not ns.cache or not ns.cache._capSeen or not ns.cache._noteSeen then
+		ns.Print("seentest: cache not loaded")
+		return
+	end
+	local n = math.floor(tonumber(arg and ns.Util.trim(arg) or "")
+		or (C.SEEN_CAP + 500))
+	if n <= C.SEEN_CAP then
+		ns.Print(("seentest: records must exceed SEEN_CAP (%d)"):format(C.SEEN_CAP))
+		return
+	end
+	if n > C.SEEN_CAP * 10 then
+		n = C.SEEN_CAP * 10
+		ns.Print(("seentest: record count clamped to %d"):format(n))
+	end
+	local run = {
+		n = n,
+		excess = n - C.SEEN_CAP,
+		dbSeenBefore = ns.db and ns.db.seen and seentestCount(ns.db.seen) or 0,
+		fails = {},
+		passStart = nil,
+		sweepSkip = nil,
+		synth = nil,
+	}
+	seentestRun = run
+	ns.Print(("seentest: db.seen guard: %d records before (count deltas are informational; live state must stay untouched)"):format(run.dbSeenBefore))
+
+	local steps = {}
+
+	-- Generation: its cost is the generator's, not the feature's.
+	steps[#steps + 1] = function()
+		local t0 = debugprofilestop()
+		run.synth = seentestBuild(run.n)
+		ns.Print(("seentest: generate %d synthetic records: %.1f ms"):format(
+			run.n, debugprofilestop() - t0))
+		seentestCheck(run, seentestCount(run.synth) == run.n,
+			"generation produced the wrong record count")
+	end
+
+	-- Create-path eviction: exactly one record leaves, the lowest claim.
+	steps[#steps + 1] = function()
+		local liveBefore = seentestLiveCount()
+		local t0 = debugprofilestop()
+		ns.cache:_capSeen({ seen = run.synth })
+		ns.Print(("seentest: capSeen probe: %.1f ms"):format(debugprofilestop() - t0))
+		seentestCheck(run, seentestLiveCount() == liveBefore,
+			"capSeen probe touched live db.seen")
+		seentestCheck(run, seentestCount(run.synth) == run.n - 1,
+			"capSeen did not evict exactly one record")
+		seentestCheck(run, run.synth["Player-1-SEENTEST"] == nil,
+			"capSeen evicted a record other than the lowest claim")
+	end
+
+	-- Sweep trim: drops the excess lowest claims, then no-ops at the cap.
+	steps[#steps + 1] = function()
+		local liveBefore = seentestLiveCount()
+		local t0 = debugprofilestop()
+		local dropped = ns.cache:_evictToCap(run.synth)
+		ns.Print(("seentest: evictToCap probe: %.1f ms"):format(debugprofilestop() - t0))
+		seentestCheck(run, seentestLiveCount() == liveBefore,
+			"evictToCap probe touched live db.seen")
+		seentestCheck(run, dropped == run.excess - 1,
+			("evictToCap dropped %d, expected %d"):format(dropped or -1, run.excess - 1))
+		seentestCheck(run, seentestCount(run.synth) == C.SEEN_CAP,
+			"evictToCap left the table at the wrong size")
+		seentestCheck(run, seentestMinAt(run.synth) == run.excess + 1,
+			"evictToCap kept records other than the highest claims")
+		local t1 = debugprofilestop()
+		dropped = ns.cache:_evictToCap(run.synth)
+		ns.Print(("seentest: evictToCap no-op check: %.1f ms"):format(debugprofilestop() - t1))
+		seentestCheck(run, dropped == 0, "evictToCap trimmed an at-cap table")
+	end
+
+	-- Real create path at cap: the new record must survive on its own
+	-- claim, with the genuinely-lowest floor evicted around it.
+	steps[#steps + 1] = function()
+		local liveBefore = seentestLiveCount()
+		local synth = seentestBuild(C.SEEN_CAP)
+		local t0 = debugprofilestop()
+		ns.cache:_noteSeen({
+			guid = "Player-NEW-SEENTEST",
+			originTime = time(),
+			unitID = "Newsubject-Testrealm",
+			addon = "TRP3",
+			contentVersion = "seentest",
+		}, { seen = synth })
+		ns.Print(("seentest: noteSeen create-at-cap probe: %.1f ms"):format(
+			debugprofilestop() - t0))
+		seentestCheck(run, seentestLiveCount() == liveBefore,
+			"noteSeen probe touched live db.seen")
+		local rec = synth["Player-NEW-SEENTEST"]
+		seentestCheck(run, rec ~= nil,
+			"noteSeen at cap evicted the record it just created")
+		seentestCheck(run, rec ~= nil and rec.at > 0,
+			"noteSeen created the record without its real claim")
+		seentestCheck(run, synth["Player-1-SEENTEST"] == nil,
+			"noteSeen evicted a record other than the lowest claim")
+		seentestCheck(run, seentestCount(synth) == C.SEEN_CAP,
+			"noteSeen left the table at the wrong size")
+	end
+
+	-- Sweep pass trigger against a fresh synthetic table, then poll the
+	-- pass to completion (the ticker owns the summary from here).
+	steps[#steps + 1] = function()
+		local t0 = debugprofilestop()
+		run.synth = seentestBuild(run.n)
+		ns.Print(("seentest: generate %d synthetic records (sweep phase): %.1f ms"):format(
+			run.n, debugprofilestop() - t0))
+		if ns.Util.isPaused() then
+			run.sweepSkip = "world paused"
+			ns.Print("seentest: sweep phase skipped (world paused); retry out of combat")
+			return
+		end
+		local ok, started = ns.cache:sweepSeenTest(run.synth)
+		if not ok then
+			run.sweepSkip = tostring(started)
+			ns.Print("seentest: sweep phase skipped (" .. tostring(started) .. ")")
+			return
+		end
+		run.passStart = GetTime()
+		ns.Print(("seentest: sweep pass kicked over %d records (sliced, %d records/frame; hitches in this phase are not the sweep)"):format(
+			started, C.SEEN_SWEEP_SLICE))
+		local ticker
+		ticker = C_Timer.NewTicker(0.25, function()
+			if not ns.cache:sweepTestBusy() then
+				ticker:Cancel()
+				ns.Print(("seentest: sweep pass completed in %.1f s wall time"):format(
+					GetTime() - run.passStart))
+				local size = seentestCount(run.synth)
+				if size == run.n then
+					seentestCheck(run, false,
+						"sweep pass ended without trimming (aborted by a pause, or the trigger failed)")
+				else
+					seentestCheck(run, size == C.SEEN_CAP,
+						"sweep pass left the table at the wrong size")
+					seentestCheck(run, seentestMinAt(run.synth) == run.excess + 1,
+						"sweep pass kept records other than the highest claims")
+				end
+				seentestSummary(run)
+				seentestRun = nil
+			elseif GetTime() - run.passStart > 120 then
+				ticker:Cancel()
+				ns.cache:sweepTestAbort()
+				seentestCheck(run, false, "sweep pass stalled past 120s and was aborted")
+				seentestSummary(run)
+				seentestRun = nil
+			end
+		end)
+	end
+
+	local stepIndex = 0
+	local function runNext()
+		stepIndex = stepIndex + 1
+		local step = steps[stepIndex]
+		if not step then
+			seentestSummary(run)
+			seentestRun = nil
+			return
+		end
+		local ok, err = pcall(step)
+		if not ok then
+			seentestCheck(run, false, "step threw: " .. tostring(err))
+			seentestSummary(run)
+			seentestRun = nil
+			return
+		end
+		-- A kicked sweep pass owns its own completion via the poll ticker;
+		-- only chain while no test pass is in flight.
+		if not (run.passStart and ns.cache:sweepTestBusy()) then
+			C_Timer.After(0, runNext)
+		end
+	end
+	C_Timer.After(0, runNext)
+end, "Self-test the db.seen cap on synthetic records (db.seen untouched); optional record count, default SEEN_CAP+500")
 
 -- Richer status command (overrides the placeholder registered in Core).
 ns.RegisterCommand("status", function()

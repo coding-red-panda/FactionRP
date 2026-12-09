@@ -41,8 +41,12 @@ frame:SetScript("OnEvent", function(_, event, ...)
 	if not handlers then
 		return
 	end
+	-- Isolated per handler so one fault cannot starve its siblings.
 	for i = 1, #handlers do
-		handlers[i](event, ...)
+		local ok, err = pcall(handlers[i], event, ...)
+		if not ok then
+			geterrorhandler()(err)
+		end
 	end
 end)
 

@@ -1395,11 +1395,26 @@ function Broadcast:serveData(serve)
 	end
 	local adapter = ns.getAvailableAdapter()
 	local profile = adapter and adapter:extract(serve.unitID)
-	local encoded = profile and ns.Dialect.encodeProfile(profile.data,
-		ns.Dialect.sendGen(serve.peerGen))
+	-- Bare call: an `and` expression truncates encodeProfile's rawSize.
+	local encoded, rawSize
+	if profile then
+		encoded, rawSize = ns.Dialect.encodeProfile(profile.data,
+			ns.Dialect.sendGen(serve.peerGen))
+	end
 	if not encoded then
 		if ns.statsError then
 			ns.statsError("encode_fail")
+		end
+		return
+	end
+	-- Receivers reject oversized raw payloads, so never queue one.
+	if rawSize and rawSize > C.PROFILE_MAX_RAW then
+		if ns.statsError then
+			ns.statsError("serve_too_large")
+		end
+		if ns.debugPeer then
+			ns.debugPeer("serve " .. (serve.unitID or Util.nameForGuid(serve.subject))
+				.. " refused (raw " .. rawSize .. " bytes)")
 		end
 		return
 	end
@@ -2274,12 +2289,24 @@ function Broadcast:onMessage(raw, context)
 	-- peek first: duplicates and stale copies skip the expensive decode.
 	local result = ns.cache:peek(candidate)
 	if not result then
-		local profileData = ns.Dialect.decodeProfile(msg.data, msg.protoVer)
+		local profileData = ns.Dialect.decodeProfile(msg.data, msg.protoVer, C.PROFILE_MAX_RAW)
 		if not profileData then
 			if ns.statsError then
 				ns.statsError("undecodable")
 			end
 			return -- corrupt or undecodable
+		end
+		-- verifyDataLeg already resolved msg.addon to a loaded adapter.
+		local valid, invalidReason = ns.getAdapter(msg.addon):validateData(profileData)
+		if not valid then
+			if ns.statsError then
+				ns.statsError("invalid_payload")
+			end
+			if ns.debugPeer then
+				ns.debugPeer("data " .. Util.nameForGuid(msg.subject)
+					.. " rejected (" .. tostring(invalidReason or "invalid") .. ")")
+			end
+			return -- malformed shape: never cached, never injected
 		end
 		candidate.data = profileData
 		result = ns.cache:tryStore(candidate)

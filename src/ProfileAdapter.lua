@@ -93,6 +93,15 @@ function ProfileAdapter:dataIsDefault(data) -- luacheck: ignore
 	return false
 end
 
+--- Whether a decoded `data` payload is structurally safe to cache and
+--- inject. The base is permissive; subclasses validate their own shape.
+--- @param data table The decoded payload.
+--- @return boolean Whether the payload may be stored.
+--- @return string|nil Rejection reason when false.
+function ProfileAdapter:validateData(data) -- luacheck: ignore
+	return true
+end
+
 --- Ask the RP AddOn to refresh our held copy from the author (best-effort,
 --- asynchronous). Only called for units we can serve.
 --- @param unitID string "Name-Realm".

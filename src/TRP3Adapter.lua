@@ -876,6 +876,46 @@ function TRP3Adapter:dataIsDefault(data)
 	return self:isAvailable() and isDefaultPid(data and data.profileID)
 end
 
+--- Structural gate for a decoded payload, mirroring what inject() reads:
+--- string profileID, table sections holding table-shaped known sections
+--- with numeric-or-absent versions, scalar clientInfo fields. Section
+--- content itself is stored wholesale, matching TRP3's own exchange.
+function TRP3Adapter:validateData(data)
+	if type(data) ~= "table" then
+		return false, "not a table"
+	end
+	if type(data.profileID) ~= "string" or data.profileID == "" then
+		return false, "bad profileID"
+	end
+	if type(data.sections) ~= "table" then
+		return false, "bad sections"
+	end
+	for _, key in ipairs({ "characteristics", "character", "misc" }) do
+		local section = data.sections[key]
+		if section ~= nil then
+			if type(section) ~= "table" then
+				return false, "bad " .. key
+			end
+			if section.v ~= nil and type(section.v) ~= "number" then
+				return false, "bad " .. key .. " version"
+			end
+		end
+	end
+	local info = data.clientInfo
+	if info ~= nil then
+		if type(info) ~= "table" then
+			return false, "bad clientInfo"
+		end
+		for _, key in ipairs({ "client", "clientVersion", "msp", "extended",
+			"isTrial", "extendedVersion", "roleplayExperience", "classID" }) do
+			if type(info[key]) == "table" then
+				return false, "bad clientInfo " .. key
+			end
+		end
+	end
+	return true
+end
+
 --- Whether the subject's profile is pullable from its author. Matches
 --- /trp3 open: sendQuery/sendMSPQuery are directed queries on a name-realm
 --- string, TRP3 creates the register entry when the author responds, so

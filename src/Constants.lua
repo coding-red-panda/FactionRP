@@ -110,6 +110,11 @@ C.REASSEMBLY_TIMEOUT = 180
 C.REASSEMBLY_MAX_CHUNKS = 512 -- ~112KB per logical message
 C.REASSEMBLY_PER_SENDER = 4   -- concurrent partial streams per sender
 
+-- Decompressed payload bound for inbound profile data. The chunk cap bounds
+-- compressed bytes only and deflate expansion is unbounded, so the
+-- serialized profile is size-checked before CBOR deserialization.
+C.PROFILE_MAX_RAW = 131072
+
 -- Seconds the online BNet game-account list is memoized; enumeration
 -- allocates client tables per account, so stale presence is acceptable.
 C.BNET_MEMO = 15
@@ -208,6 +213,10 @@ C.SERVE_MESH_DENSE = 10
 -- are rejected; the floor is clock-derived, so a skew tolerance applies.
 C.FRESHNESS_SKEW = 3600
 
+-- Hard cap on persisted freshness records (db.seen); overflow evicts the
+-- lowest-claim record.
+C.SEEN_CAP = 20000
+
 -- Version announcement (issue #19) -----------------------------------------
 --
 -- Once per session we broadcast "VER <version>" on the comm channel, read
@@ -227,6 +236,9 @@ C.CACHE_TTL = 300
 
 -- How often (seconds) the cache sweeps and removes expired entries.
 C.CACHE_SWEEP_INTERVAL = 60
+
+-- Records the sliced seen-record sweep drains per frame.
+C.SEEN_SWEEP_SLICE = 50
 
 -- Received-profile re-publish ------------------------------------------------
 --
@@ -288,7 +300,7 @@ C.INJECT_BURST = 2
 C.DEBUG_CATEGORIES = {
 
 	{ key = "receive",   desc = "Log each fully-received inbound message" },
-	{ key = "cache",     desc = "Log cache store/update/refresh results" },
+	{ key = "cache",     desc = "Log cache store/update/refresh results and seen-cap evictions" },
 	{ key = "queue",     desc = "Log received-profile queueing and skips" },
 	{ key = "fanout",    desc = "Log the REQ contact pick" },
 	{ key = "chunks",    desc = "Log every wire chunk in/out (very noisy)" },

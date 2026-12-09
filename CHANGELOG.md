@@ -6,12 +6,38 @@
 - Chomp is now embedded (with ChatThrottleLib and CallbackHandler-1.0), so
   throttled sends no longer depend on another add-on shipping it. The raw
   `SendAddonMessage`/`SendGameData` fallbacks are gone with it.
+- `/frp seentest [records]` self-tests the db.seen cap end-to-end on
+  synthetic records (db.seen is never touched: same-frame no-touch
+  brackets on every synchronous probe, plus a leak fingerprint at
+  summary), with per-phase timing that separates generator cost from the
+  eviction feature, including the real create path at cap. Seen-cap
+  evictions log under the `cache` debug category.
+- `/frp codec` now also verifies the inbound payload-validation gate
+  against known-good and known-malformed payload shapes.
 
 ### Changed
 - You now have to be IC to pull profile data with FRP. You do not have to
   be IC to serve it. Requests made while OOC are skipped rather than
   queued. `/frp iccheck` toggles the check (on by default) if
   you'd rather pull while OOC.
+- Register feedback no longer pays a full profile extraction to discover
+  nothing changed: a cheap register version probe skips the section copy
+  when the content version is unchanged (hover/selection and TRP3 update
+  events for subjects other than yourself).
+- The persisted freshness-record sweep now drains a slice per frame
+  instead of scanning the whole record table in one pass, and surfaces
+  slice faults through the error handler instead of stranding the sweep.
+- Persisted freshness records are now hard-capped at 20000; overflow
+  evicts the lowest-claim record, and the sweep trims a table already
+  past the cap.
+- Inbound profile payloads are now schema-validated before they reach the
+  cache or the RP AddOn's register. Malformed shapes (non-table sections,
+  non-string profileID, non-numeric section versions, table-valued
+  clientInfo fields) are dropped and counted as `invalid_payload` instead
+  of erroring mid-injection or writing corrupt register state.
+- Servers now refuse to serve profiles whose serialized size exceeds the
+  inbound raw-size cap, instead of queueing a serve every updated receiver
+  would reject after decompression.
 - Data legs are now participant-bound, so we no longer accept subject data from randos
   who didn't engage with us. Previously, as long as subject envelope was sane,
   we just ate the stranger candy.
@@ -32,6 +58,10 @@
   full account-list re-enumeration at the probe-tick cadence. The
   online-account memo is now governed by its TTL alone; only
   `BN_DISCONNECTED` clears it early.
+- Inbound profile payloads are now size-bounded before deserialization,
+  matching the bound the About exchange already applied.
+- A fault in one event handler no longer suppresses the other handlers
+  registered for the same event.
 
 ### Removed
 - Protocol generation 5 support dropped. The LibSerialize dialect and the
