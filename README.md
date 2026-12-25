@@ -121,9 +121,10 @@ or any REQ: shared-club members, BNet friends, and groupmates all have a
 pull path outside FRP — TRP3 sends its own vernum query on the same
 mouseover/target, deliverable over the shared-club whisper route or an
 automatic BNet reroute for friends (Chomp resolves a friend's game account
-and sends game data instead of a whisper). A `REQ` would just duplicate
-the native pull, which fills our cache anyway once it lands via the
-received listener.
+and sends game data instead of a whisper). Guild membership is checked
+directly on the selected unit before the slower club roster is consulted.
+A `REQ` would just duplicate the native pull, which fills our cache anyway
+once it lands via the received listener.
 
 Requests deduplicate per subject (active + queued + a `REQ_COOLDOWN` cooldown) and
 wait in a small bounded FIFO. On the serving side, unicast REQs are

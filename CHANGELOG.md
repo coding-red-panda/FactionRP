@@ -26,20 +26,18 @@
   queued. `/frp iccheck` toggles the check (on by default) if
   you'd rather pull while OOC.
 - Register feedback no longer pays a full profile extraction to discover
-  nothing changed: a cheap register version probe skips the section copy
+  nothing changed. A cheap register version probe skips the section copy
   when the content version is unchanged (hover/selection and TRP3 update
   events for subjects other than yourself).
 - The persisted freshness-record sweep now drains a slice per frame
   instead of scanning the whole record table in one pass, and surfaces
   slice faults through the error handler instead of stranding the sweep.
-- Persisted freshness records are now hard-capped at 20000; overflow
-  evicts the lowest-claim record, and the sweep trims a table already
-  past the cap.
-- Inbound profile payloads are now schema-validated before they reach the
-  cache or the RP AddOn's register. Malformed shapes (non-table sections,
-  non-string profileID, non-numeric section versions, table-valued
-  clientInfo fields) are dropped and counted as `invalid_payload` instead
-  of erroring mid-injection or writing corrupt register state.
+- You can now hold up to 20,000 persisted freshness records, and overflow
+  evicts the lowest-claim ones. If you (somehow, idk how) managed to exceed
+  that already, FRP will sweep those away when you log in or reload.
+- Inbound profile payloads are now properly validated before they are cached
+  or registered, meaning malformed shapes will be dropped instead of causing errors
+  or corrupting your profile registry.
 - Servers now refuse to serve profiles whose serialized size exceeds the
   inbound raw-size cap, instead of queueing a serve every updated receiver
   would reject after decompression.
@@ -51,11 +49,11 @@
   already.
 - Common contacts are now skipped at pick time too, not just at request
   time, so the "Requesting profile in Ns" countdown no longer arms (or
-  sits dead) for subjects we were never going to pull.
-- A stale relay serve can no longer wipe your held About: serves are now
-  refused when they're both older than what we hold AND carry no
-  content. A lower version alone doesn't prove stale, since a reset
-  profile legitimately restarts low.
+  sits dead) for subjects we were never going to pull. Guild membership
+  is checked directly on the selected unit, so stale club roster data
+  cannot let a guildmate pull through.
+- Stale relays can no longer nuke your held Abouts. Serves are just refused
+  now if they're older than what we've got and carry no content.
 
 ### Bug Fixes
 - Fixed issue where progress bar didn't progress on about button.
@@ -67,6 +65,8 @@
   matching the bound the About exchange already applied.
 - A fault in one event handler no longer suppresses the other handlers
   registered for the same event.
+- Fixed issue where FRP would incorrectly try to pull BNet and guild profiles.
+  That's TRP's domain, and we leave that shit alone.
 
 ### Removed
 - Protocol generation 5 support dropped. The LibSerialize dialect and the
