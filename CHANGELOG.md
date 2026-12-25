@@ -16,6 +16,11 @@
   against known-good and known-malformed payload shapes.
 
 ### Changed
+- Updated prefix from `FactionRP` to `FRP` to allow more bytes sent per chunk.
+  This *will* break compatibility with older versions. Update your shit. :gun:
+- FRP now has a bucket capacity of ~10msg/s which it tracks independently,
+  that will allow smaller profiles to send faster and help bound FRP's send
+  rate so it's less likely to be throttled.
 - You now have to be IC to pull profile data with FRP. You do not have to
   be IC to serve it. Requests made while OOC are skipped rather than
   queued. `/frp iccheck` toggles the check (on by default) if
