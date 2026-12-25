@@ -7,8 +7,9 @@ live in `src/Constants.lua`.
 
 ## Transport
 
-All traffic uses the addon-message prefix `FactionRP` (`C.MSG_PREFIX`, ≤16
-bytes) and travels over these mediums:
+Protocol traffic uses the addon-message prefix `FRP` (`C.MSG_PREFIX`, ≤16
+bytes), apart from the one-way legacy `VER` copy described below, and travels
+over these mediums:
 
 | Medium     | API path                                         | Reach                        |
 |------------|--------------------------------------------------|------------------------------|
@@ -18,6 +19,12 @@ bytes) and travels over these mediums:
 
 The send primitives accept group kinds (`PARTY`/`RAID`/`INSTANCE_CHAT`) but
 nothing uses them — group comms are TRP3's domain.
+
+`FactionRP` (`C.LEGACY_MSG_PREFIX`) was the transport prefix before it was
+shortened. Current clients do not accept legacy-prefix traffic; outbound
+`VER` announcements are duplicated onto it only so pre-shortening clients
+still receive an update notice. Setting `C.LEGACY_MSG_PREFIX` to nil retires
+those duplicates after the transition.
 
 `frpcomms` is an ordinary custom chat channel (like `/1`), joined via
 `JoinTemporaryChannel`. Its name is fixed since generation 6: the
@@ -159,8 +166,16 @@ chunks are dropped without consequence to the sender — buggy is not hostile.
 
 Every outbound chunk — data or control — queues through a paced send queue:
 
-- **Rate**: `C.SEND_RATE` chunks per second (the single outbound dial),
-  released on a `C.SEND_INTERVAL` tick via a fractional token bucket.
+- **Budget mode** (default): a per-prefix token bucket with
+  `SEND_BUCKET_CAP` burst capacity refilling at `SEND_BUCKET_REFILL`
+  messages per second. `SEND_BUCKET_RESERVE` is held back as timing slack,
+  so the defaults permit a 9-chunk burst and a sustained 1 chunk/second.
+  The local budget starts empty at addon load because the real remaining
+  allowance is not queryable; it refills by elapsed time even while sends
+  are held.
+- **Legacy mode**: setting `SEND_BUCKET_ENABLED = false` restores the old
+  fixed-rate limiter, `C.SEND_RATE` chunks per second released on a
+  `C.SEND_INTERVAL` tick.
 - **Bound**: `C.SEND_QUEUE_CAP` chunks. A *leg* (one message to one
   destination) that cannot fit entirely is dropped whole — partial legs only
   produce guaranteed-incomplete messages downstream.
@@ -315,12 +330,16 @@ later. Generations older than the pinned one get no notice at all.
 Stray-generation clients accept a higher-generation `VER`
 (their gate only rejects *lower* generations), so the notice still
 reaches them. Repoint `VER_STRAY_CHANNEL` on every `PROTO_MAJOR` bump
-that strands a channel. A receiver that hears a newer version
-than its own prints a chat notice that it is outdated. Notices are deduped by
-the highest version already announced that session, so a wave of peers
-logging in cannot spam the chat; `/frp status` shows the newest version
-announced by any peer. No reply is ever sent — discovery/backpressure is not
-the goal, awareness is.
+that strands a channel. While `C.LEGACY_MSG_PREFIX` is set, every channel
+launch carries the same `VER` chunk twice: once on the current `FRP` prefix
+and once on the pre-shortening `FactionRP` prefix. The legacy copy is
+strictly a one-way migration notice; legacy-prefix replies and data are not
+accepted. A receiver that hears a
+newer version than its own prints a chat notice that it is outdated.
+Notices are deduped by the highest version already announced that session,
+so a wave of peers logging in cannot spam the chat; `/frp status` shows the
+newest version announced by any peer. No reply is ever sent —
+discovery/backpressure is not the goal, awareness is.
 
 ## The pull exchange
 
@@ -366,10 +385,13 @@ profile; an ungranted pendingServe expires via `SERVE_TIMEOUT`. The window
 is bounded
 by a stall watch — no chunk from the grantee for `REQ_DATA_STALL`
 ends it early — and by a deadline that starts as `REQ_DATA_TIMEOUT`
-and recomputes once the serve's first chunk lands: `total / SEND_RATE`
-scaled by a per-request upward jitter (`REQ_DATA_JITTER_PCT`, up to +25%)
-plus queued-traffic headroom and a stall-length grace. A serve that keeps
-landing chunks gets the time its own size provably needs.
+and recomputes once the serve's first chunk lands: `total` divided by the
+conservative peer sustained rate, scaled by per-request upward jitter
+(`REQ_DATA_JITTER_PCT`, up to +25%) plus queued-traffic headroom and a
+stall-length grace. The peer rate is the slower of the legacy fixed rate and
+the budget refill rate, so peers in either send mode remain inside the
+deadline. A serve that keeps landing chunks gets the time its own size
+provably needs.
 
 **Channel fallback.** When the unicast leg fails — no reachable contact,
 a silent contact, or a serve that stalled or expired — the subject gets
@@ -689,8 +711,9 @@ envelope stamp picks the dialect deterministically, no probing. The
 server bounds the payload before offering (`ABOUT_MAX_RAW` serialized,
 `ABOUT_MAX_ENCODED` on the wire); the `AO` advertisement lets the
 requester reject oversized Abouts before granting, and the same number
-drives the loading deadline (`queueDepth + expected chunks / SEND_RATE +
-ABOUT_STALL`). `ABOUT_TIMEOUT` bounds the whole exchange,
+drives the loading deadline (local queue depth at the active sustained rate,
+plus expected chunks at the conservative peer rate, plus `ABOUT_STALL`).
+`ABOUT_TIMEOUT` bounds the whole exchange,
 `ABOUT_COOLDOWN` rate-limits button presses, and `ABOUT_SOURCE_*` tracks
 which peer served the profile so the About pull can prefer them.
 
