@@ -396,8 +396,9 @@ end
 
 --- One-time broadcast of our addon version on every channel we sit on, plus
 --- the pinned stray channel of an amputated generation. VER is frozen
---- vocabulary, so one chunk build covers all of them. Retried while channel
---- joins pend; gives up after C.VER_BROADCAST_ATTEMPTS.
+--- vocabulary, so one chunk build covers every channel and, while configured,
+--- the legacy prefix too. Retried while channel joins pend; gives up after
+--- C.VER_BROADCAST_ATTEMPTS.
 function Broadcast:broadcastVersion()
 	if Util.isPaused() then
 		self.versionPending = true
@@ -444,6 +445,9 @@ function Broadcast:broadcastVersion()
 	end
 	local chunks = self:buildCtl("VER", { version = version })
 	if comms:sendChunksAddon(chunks, "CHANNEL", idx) then
+		if C.LEGACY_MSG_PREFIX then
+			comms:sendChunksAddon(chunks, "CHANNEL", idx, { prefix = C.LEGACY_MSG_PREFIX })
+		end
 		if ns.statsLeg then
 			ns.statsLeg("ver", 1)
 		end
@@ -452,11 +456,18 @@ function Broadcast:broadcastVersion()
 		end
 	end
 	for _, name in pairs(C.LEGACY_CHANNELS) do
-		comms:sendChunksChannel(chunks, name)
+		if comms:sendChunksChannel(chunks, name) and C.LEGACY_MSG_PREFIX then
+			comms:sendChunksChannel(chunks, name, { prefix = C.LEGACY_MSG_PREFIX })
+		end
 	end
 	if strayChan then
-		if comms:sendChunksChannel(chunks, strayChan) and ns.debugPeer then
-			ns.debugPeer("ver " .. version .. " -> " .. strayChan)
+		if comms:sendChunksChannel(chunks, strayChan) then
+			if C.LEGACY_MSG_PREFIX then
+				comms:sendChunksChannel(chunks, strayChan, { prefix = C.LEGACY_MSG_PREFIX })
+			end
+			if ns.debugPeer then
+				ns.debugPeer("ver " .. version .. " -> " .. strayChan)
+			end
 		end
 		-- Keep membership until the paced queue has flushed the chunk.
 		C_Timer.After(C.VER_PREV_CHANNEL_HOLD, function()
@@ -599,8 +610,10 @@ function Broadcast:tick()
 			local deadline = req.at + C.REQ_DATA_TIMEOUT
 			if streamTotal then
 				req.jitter = req.jitter or (1 + math.random() * C.REQ_DATA_JITTER_PCT)
-				deadline = req.at + (streamTotal / C.SEND_RATE) * req.jitter
-					+ comms:queueDepth() / C.SEND_RATE + C.REQ_DATA_STALL
+				local peerRate = comms:peerSustainedSendRate()
+				local queueRate = comms:sustainedSendRate()
+				deadline = req.at + (streamTotal / peerRate) * req.jitter
+					+ comms:queueDepth() / queueRate + C.REQ_DATA_STALL
 			end
 			if stalled or now > deadline then
 				-- The serve stalled or died; drop the sender's partial
@@ -1061,7 +1074,8 @@ function Broadcast:issueRequest(guid, unitID, now)
 	local req = {
 		state = "contact", at = now, unitID = unitID,
 		medium = contact.medium, target = contact.target,
-		sendDeadline = now + C.REQ_CONTACT_TIMEOUT + comms:queueDepth() / C.SEND_RATE,
+		sendDeadline = now + C.REQ_CONTACT_TIMEOUT
+			+ comms:queueDepth() / comms:sustainedSendRate(),
 		participants = {},
 	}
 
@@ -3247,11 +3261,12 @@ function About:onMessage(ctl, msg, context)
 
 		request.route, request.encodedLen = route, encodedLen
 		request.phase = "loading"
-		-- Bound the whole drain: queue wait + expected chunks at SEND_RATE
-		-- plus a stall grace, the same shape the profile exchange uses.
+		-- Bound the whole drain: local queue wait at the active rate,
+		-- remote chunks at the conservative peer rate, plus a stall grace.
 		local expectedChunks = math.ceil((encodedLen + C.ABOUT_ENVELOPE_OVERHEAD) / C.CHUNK_SIZE)
 		request.loadUntil = GetTime()
-			+ (ns.comms:queueDepth() + expectedChunks) / C.SEND_RATE
+			+ ns.comms:queueDepth() / ns.comms:sustainedSendRate()
+			+ expectedChunks / ns.comms:peerSustainedSendRate()
 			+ C.ABOUT_STALL
 
 		if ns.debugAbout then

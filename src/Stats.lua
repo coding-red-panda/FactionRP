@@ -490,6 +490,15 @@ function SECTIONS.queue()
 		ns.comms and ns.comms:queueDepth() or 0, s.queue.highWater,
 		s.queue.dwellN > 0 and fmtMs(s.queue.dwellSum / s.queue.dwellN * 1000) or "n/a",
 		fmtMs(s.queue.dwellMax * 1000)))
+	if ns.comms then
+		if C.SEND_BUCKET_ENABLED then
+			ns.Print(("send budget: %.1f/%d messages | sustained %g/s"):format(
+				ns.comms:wireBudget(), math.max(0, C.SEND_BUCKET_CAP - C.SEND_BUCKET_RESERVE),
+				C.SEND_BUCKET_REFILL))
+		else
+			ns.Print(("send budget: off | legacy rate %g/s"):format(C.SEND_RATE))
+		end
+	end
 	for name, depth in pairs(s.queues) do
 		ns.Print(("  %s queue high-water: %d"):format(name, depth))
 	end

@@ -20,6 +20,9 @@ C.PROTO_MAJOR = 6
 
 -- Addon-message prefix registered with the client; max 16 characters.
 C.MSG_PREFIX = "FRP"
+-- Transport prefix used before the shortening; VER duplicates reach outdated clients.
+-- Set nil after the transition to stop the duplicate announcements.
+C.LEGACY_MSG_PREFIX = "FactionRP"
 
 -- "about" rides ordinary envelopes on the ABOUT_SUBJECT endpoint and speaks
 -- the FRP1 dialect verb schemas like every other service (see Dialects.lua).
@@ -62,10 +65,17 @@ C.SEPARATOR = "||"
 -- to leave room for the chunk-framing header.
 C.CHUNK_SIZE = 220
 
--- Outbound pacing: SEND_RATE chunks per second released on a SEND_INTERVAL
--- tick via a fractional token bucket (credit capped at SEND_RATE).
+-- Outbound pacing. With the budget bucket disabled, SEND_RATE chunks per
+-- second release on a SEND_INTERVAL tick via the legacy fractional bucket.
 C.SEND_INTERVAL = 0.2
 C.SEND_RATE = 2
+
+-- Per-prefix send budget: burst up to the usable cap, then refill. The
+-- reserve keeps one token unused as slack against client/server timing edges.
+C.SEND_BUCKET_ENABLED = true
+C.SEND_BUCKET_CAP = 10
+C.SEND_BUCKET_REFILL = 1
+C.SEND_BUCKET_RESERVE = 1
 
 -- Cap on the reusable send-descriptor pool; sends beyond it just allocate.
 C.POOL_SEND_DESC = 256
@@ -101,8 +111,9 @@ C.CTL_PROTO = "FRP1"
 C.ABOUT_SUBJECT = "_frpabout"
 
 -- Seconds a partial multi-chunk message is kept before discard, measured
--- from its first chunk. Must exceed the sender's worst-case drain at
--- SEND_RATE: the largest legit leg is the About data payload, ~150 chunks.
+-- from its first chunk. Must exceed the sender's worst-case drain at the
+-- active sustained rate: the largest legit leg is the About data payload,
+-- ~150 chunks.
 C.REASSEMBLY_TIMEOUT = 180
 
 -- Bounds on inbound chunk streams. No legit send should

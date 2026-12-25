@@ -1262,8 +1262,8 @@ function ns.RunSelfabout(arg)
 	end
 	local prevEcho, prevNoPull = comms.selfEchoUntil, ns.broadcast.selfxNoPull
 	local prevDebugAbout = ns.debugAbout
-	-- The window must outlive the worst-case drain: at SEND_RATE chunks per
-	-- second a full AD leg takes longer than a couple of minutes.
+	-- The window must outlive the worst-case drain: at the sustained send
+	-- rate a full AD leg takes longer than a couple of minutes.
 	comms.selfEchoUntil = GetTime() + C.ABOUT_TIMEOUT
 	ns.broadcast.selfxNoPull = true
 	-- Narrate the exchange hops for the run so a failure names the dead leg.
@@ -1323,7 +1323,7 @@ function ns.RunSelfabout(arg)
 	ns.Print(("selfabout: pulling %s about %s via self-whisper")
 		:format(unitID, tostring(profileID)))
 	local tries = 0
-	-- The exchange bounds itself (loadUntil ~= expectedChunks/SEND_RATE +
+	-- The exchange bounds itself (loadUntil ~= expectedChunks/sustained-rate +
 	-- stall); the cap only covers the case where even that bookkeeping dies.
 	local maxTries = math.ceil(C.ABOUT_TIMEOUT) + 60
 	local ticker
