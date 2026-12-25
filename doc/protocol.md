@@ -245,10 +245,12 @@ any parseable inbound message → confirmed (BNET_CONFIRM_TTL)
   `BN_FRIEND_ACCOUNT_ONLINE` clears
   the ignore *of the account that logged in* (resolved friendId →
   gameAccountInfo) with a fresh probe slate — other accounts' ignores stay
-  put. `BN_FRIEND_INFO_CHANGED`/`FRIENDLIST_UPDATE` merely invalidate the
-  online-account memo (they fire on zone/status churn and would otherwise
-  resurrect ignored accounts before their TTL). `BN_DISCONNECTED` wipes
-  the map.
+  put. `BN_DISCONNECTED` wipes the map. The online-account memo is
+  TTL-governed only (`BNET_MEMO`); presence events
+  (`BN_FRIEND_INFO_CHANGED`/`FRIENDLIST_UPDATE`) do not invalidate it.
+  They fire on zone/status churn, and invalidating on each drove
+  re-enumeration at the probe-tick cadence instead of the memo baseline
+  (issue #103). Stale presence in the memo is accepted by design.
 - **Data and REQ legs on BNet go to confirmed accounts only.**
 
 Whisper peers (cross-faction club members) use the same probe/confirm/ignore

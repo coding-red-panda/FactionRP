@@ -28,6 +28,10 @@
 
 ### Bug Fixes
 - Fixed issue where progress bar didn't progress on about button.
+- Fixed Battle.net presence churn (zone changes, status updates) forcing
+  full account-list re-enumeration at the probe-tick cadence. The
+  online-account memo is now governed by its TTL alone; only
+  `BN_DISCONNECTED` clears it early.
 
 ### Removed
 - Protocol generation 5 support dropped. The LibSerialize dialect and the
