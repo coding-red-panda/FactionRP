@@ -19,7 +19,7 @@ C.PROTO_MAJOR = 6
 -- Communication -------------------------------------------------------------
 
 -- Addon-message prefix registered with the client; max 16 characters.
-C.MSG_PREFIX = "FactionRP"
+C.MSG_PREFIX = "FRP"
 
 -- "about" rides ordinary envelopes on the ABOUT_SUBJECT endpoint and speaks
 -- the FRP1 dialect verb schemas like every other service (see Dialects.lua).
