@@ -117,14 +117,14 @@ function Scanner:onSelect(unit)
 		end
 		local adapter = ns.getAvailableAdapter()
 		local unitID = adapter and adapter:getUnitID(unit)
-		if not ns.Util.canWeUse(unitID) then
+		local inMyGuild = UnitIsInMyGuild(unit)
+		if not ns.Util.canWeUse(unitID, inMyGuild) then
 			return
 		end
-		-- Club mates, BNet friends, and groupmates get pulled by TRP3's
-		-- own vernum query on this same selection — skip ours, and never
-		-- arm the hover countdown for them.
+		-- TRP3 pulls guild/club mates, BNet friends, and groupmates itself.
+		-- Skip before the hover countdown arms.
 		if adapter and adapter.name == C.SOURCE.TRP3
-			and ns.broadcast:nativePullPath(guid, unitID)
+			and (inMyGuild or ns.broadcast:nativePullPath(guid, unitID))
 		then
 			if ns.debugPeer then
 				ns.debugPeer("req " .. (unitID or tostring(guid))
