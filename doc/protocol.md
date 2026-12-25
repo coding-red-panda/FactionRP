@@ -462,12 +462,14 @@ rules (they just hit the per-requester channel throttle harder).
   profile." while the player is OOC.
 - Subjects with a native pull path — shared club, BNet friend, or group
   member — are filtered at selection, before the countdown arms or any
-  REQ schedules. The RP AddOn's own query on the same mouseover/target
-  already pulls them (TRP3's vernum exchange, deliverable over the shared
-  club's cross-faction whisper route or Chomp's automatic BNet reroute
-  for friends) — a `REQ` would duplicate the native pull, whose landing
-  fills our cache via the received listener anyway. The indicator stays
-  silent for them too: no countdown, no Go-IC hint.
+  REQ schedules. Guild membership is checked directly on the selected
+  unit before the club roster is consulted. The RP AddOn's own query on
+  the same mouseover/target already pulls them (TRP3's vernum exchange,
+  deliverable over the shared club's cross-faction whisper route or
+  Chomp's automatic BNet reroute for friends) — a `REQ` would duplicate
+  the native pull, whose landing fills our cache via the received listener
+  anyway. The indicator stays silent for them too: no countdown, no Go-IC
+  hint.
 - Pending subjects queue dedup'd (`REQ_BACKLOG_CAP`=8, oldest dropped on
   overflow) and are re-validated on release — a subject cached or served
   while waiting never sends.
