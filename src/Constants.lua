@@ -19,7 +19,10 @@ C.PROTO_MAJOR = 6
 -- Communication -------------------------------------------------------------
 
 -- Addon-message prefix registered with the client; max 16 characters.
-C.MSG_PREFIX = "FactionRP"
+C.MSG_PREFIX = "FRP"
+-- Transport prefix used before the shortening; VER duplicates reach outdated clients.
+-- Set nil after the transition to stop the duplicate announcements.
+C.LEGACY_MSG_PREFIX = "FactionRP"
 
 -- "about" rides ordinary envelopes on the ABOUT_SUBJECT endpoint and speaks
 -- the FRP1 dialect verb schemas like every other service (see Dialects.lua).
@@ -62,10 +65,17 @@ C.SEPARATOR = "||"
 -- to leave room for the chunk-framing header.
 C.CHUNK_SIZE = 220
 
--- Outbound pacing: SEND_RATE chunks per second released on a SEND_INTERVAL
--- tick via a fractional token bucket (credit capped at SEND_RATE).
+-- Outbound pacing. With the budget bucket disabled, SEND_RATE chunks per
+-- second release on a SEND_INTERVAL tick via the legacy fractional bucket.
 C.SEND_INTERVAL = 0.2
 C.SEND_RATE = 2
+
+-- Per-prefix send budget: burst up to the usable cap, then refill. The
+-- reserve keeps one token unused as slack against client/server timing edges.
+C.SEND_BUCKET_ENABLED = true
+C.SEND_BUCKET_CAP = 10
+C.SEND_BUCKET_REFILL = 1
+C.SEND_BUCKET_RESERVE = 1
 
 -- Cap on the reusable send-descriptor pool; sends beyond it just allocate.
 C.POOL_SEND_DESC = 256
@@ -101,14 +111,20 @@ C.CTL_PROTO = "FRP1"
 C.ABOUT_SUBJECT = "_frpabout"
 
 -- Seconds a partial multi-chunk message is kept before discard, measured
--- from its first chunk. Must exceed the sender's worst-case drain at
--- SEND_RATE: the largest legit leg is the About data payload, ~150 chunks.
+-- from its first chunk. Must exceed the sender's worst-case drain at the
+-- active sustained rate: the largest legit leg is the About data payload,
+-- ~150 chunks.
 C.REASSEMBLY_TIMEOUT = 180
 
 -- Bounds on inbound chunk streams. No legit send should
 -- come even close to these.
 C.REASSEMBLY_MAX_CHUNKS = 512 -- ~112KB per logical message
 C.REASSEMBLY_PER_SENDER = 4   -- concurrent partial streams per sender
+
+-- Decompressed payload bound for inbound profile data. The chunk cap bounds
+-- compressed bytes only and deflate expansion is unbounded, so the
+-- serialized profile is size-checked before CBOR deserialization.
+C.PROFILE_MAX_RAW = 131072
 
 -- Seconds the online BNet game-account list is memoized; enumeration
 -- allocates client tables per account, so stale presence is acceptable.
@@ -208,6 +224,10 @@ C.SERVE_MESH_DENSE = 10
 -- are rejected; the floor is clock-derived, so a skew tolerance applies.
 C.FRESHNESS_SKEW = 3600
 
+-- Hard cap on persisted freshness records (db.seen); overflow evicts the
+-- lowest-claim record.
+C.SEEN_CAP = 20000
+
 -- Version announcement (issue #19) -----------------------------------------
 --
 -- Once per session we broadcast "VER <version>" on the comm channel, read
@@ -227,6 +247,9 @@ C.CACHE_TTL = 300
 
 -- How often (seconds) the cache sweeps and removes expired entries.
 C.CACHE_SWEEP_INTERVAL = 60
+
+-- Records the sliced seen-record sweep drains per frame.
+C.SEEN_SWEEP_SLICE = 50
 
 -- Received-profile re-publish ------------------------------------------------
 --
@@ -288,7 +311,7 @@ C.INJECT_BURST = 2
 C.DEBUG_CATEGORIES = {
 
 	{ key = "receive",   desc = "Log each fully-received inbound message" },
-	{ key = "cache",     desc = "Log cache store/update/refresh results" },
+	{ key = "cache",     desc = "Log cache store/update/refresh results and seen-cap evictions" },
 	{ key = "queue",     desc = "Log received-profile queueing and skips" },
 	{ key = "fanout",    desc = "Log the REQ contact pick" },
 	{ key = "chunks",    desc = "Log every wire chunk in/out (very noisy)" },

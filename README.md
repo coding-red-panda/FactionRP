@@ -201,8 +201,14 @@ whisper confirms the sender as a relay.
 
 Because there is otherwise no way to learn that your FactionRP is outdated
 except checking Curse, every client announces its addon version once per
-session: shortly after logging in it broadcasts a single version message on
-our hidden comm channel (see "Request pipeline"). The announcement also goes
+session: shortly after logging in it broadcasts a version message on
+our hidden comm channel (see "Request pipeline"). While
+`C.LEGACY_MSG_PREFIX` is set, each launch sends the same `VER` chunk twice:
+once on the current `FRP` addon-message prefix and once on the
+pre-shortening `FactionRP` prefix, so clients from before the prefix change
+still receive the notice even though no other legacy-prefix traffic is
+accepted. Setting the constant to nil retires the legacy copy after the
+transition. The announcement also goes
 to a pinned legacy channel: old-protocol peers are on a
 disjoint channel by design, so we briefly join `frp5comms` (the stranded
 proto-5 fleet — older generations get no notice), launch the
@@ -259,12 +265,17 @@ stacks behind a saturated queue. Pending subjects wait in a small dedup'd
 FIFO (`REQ_BACKLOG_CAP`) and are re-validated when released — a subject
 whose profile arrived from another exchange while it waited never sends.
 
-All chunk sends go through a paced internal queue — `C.SEND_RATE` chunks per
-second is the single outbound rate dial, released via a token bucket on the
-`SEND_INTERVAL` tick — and each primitive is additionally routed through **Chomp** —
-the ChatThrottleLib wrapper TRP3 ships, vendored here along with its
-dependencies — on the `LOW` priority queue. This coalesces our outbound traffic into the same
-global throttle queues every addon shares, so FactionRP cannot starve another
+All chunk sends go through a paced internal queue. By default it mirrors the
+client's per-prefix message allowance: `SEND_BUCKET_CAP` messages of burst
+budget refilling at `SEND_BUCKET_REFILL` messages per second, with
+`SEND_BUCKET_RESERVE` held back as timing slack. The usable burst is therefore
+9 chunks and the sustained rate 1 chunk/second. Setting
+`SEND_BUCKET_ENABLED = false` restores the legacy fixed-rate behavior:
+`C.SEND_RATE` chunks per second released on the `SEND_INTERVAL` tick. Each
+primitive is additionally routed through **Chomp** — the ChatThrottleLib
+wrapper TRP3 ships, vendored here along with its dependencies — on the `LOW`
+priority queue. This coalesces our outbound traffic into the same global
+throttle queues every addon shares, so FactionRP cannot starve another
 addon's sends (notably TRP3's unthrottled map-scan `C_SCAN` requests, which are
 sensitive to chat-frame send backoff — see issue #1). The comm channel join is
 also idempotent: it is skipped when we are already in the channel, since every
@@ -386,8 +397,15 @@ Running the base command with no (or an unrecognised) sub-command prints the usa
   `errors`, `queue`, `last [n]`; `reset` zeroes everything.
 * `/factionrp codec` — Verify the wire codec against known-answer vectors
   produced by the previous implementation (raw-deflate format, channel
-  escape byte-identity, pre-change payload decode, round-trip). PASS on all
-  checks is required before shipping codec changes.
+  escape byte-identity, pre-change payload decode, round-trip, payload
+  validation). PASS on all checks is required before shipping codec
+  changes.
+* `/factionrp seentest [records]` — Self-test the db.seen cap end-to-end on
+  synthetic records: create-path eviction (including the real noteSeen
+  create path at cap), sweep trim, and the sweep pass trigger. db.seen is
+  never touched; phases run in separate frames and are timed separately,
+  so a hitch is attributable to the generator vs the cap. Default count is
+  SEEN_CAP+500, clamped at 10x SEEN_CAP.
 * `/factionrp mem` — Show live addon memory after a forced garbage collection
   and counter refresh. `churn [n]` samples the allocation rate over n seconds
   (default 10); `census` counts the suspect internal tables (queues, cache,
@@ -405,7 +423,7 @@ debugging can be targeted, or everything can be enabled at once with
 The categories:
 
 * `receive` — a message is received, including sender GUID
-* `cache` — a profile is stored or refreshed in the cache
+* `cache` — a profile is stored or refreshed in the cache, and seen-cap evictions
 * `queue` — a received RP-AddOn profile is queued for re-publication, or skipped
 * `fanout` — the REQ contact pick (medium + target; see also
   `/frp relays`)

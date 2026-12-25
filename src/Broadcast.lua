@@ -396,8 +396,9 @@ end
 
 --- One-time broadcast of our addon version on every channel we sit on, plus
 --- the pinned stray channel of an amputated generation. VER is frozen
---- vocabulary, so one chunk build covers all of them. Retried while channel
---- joins pend; gives up after C.VER_BROADCAST_ATTEMPTS.
+--- vocabulary, so one chunk build covers every channel and, while configured,
+--- the legacy prefix too. Retried while channel joins pend; gives up after
+--- C.VER_BROADCAST_ATTEMPTS.
 function Broadcast:broadcastVersion()
 	if Util.isPaused() then
 		self.versionPending = true
@@ -444,6 +445,9 @@ function Broadcast:broadcastVersion()
 	end
 	local chunks = self:buildCtl("VER", { version = version })
 	if comms:sendChunksAddon(chunks, "CHANNEL", idx) then
+		if C.LEGACY_MSG_PREFIX then
+			comms:sendChunksAddon(chunks, "CHANNEL", idx, { prefix = C.LEGACY_MSG_PREFIX })
+		end
 		if ns.statsLeg then
 			ns.statsLeg("ver", 1)
 		end
@@ -452,11 +456,18 @@ function Broadcast:broadcastVersion()
 		end
 	end
 	for _, name in pairs(C.LEGACY_CHANNELS) do
-		comms:sendChunksChannel(chunks, name)
+		if comms:sendChunksChannel(chunks, name) and C.LEGACY_MSG_PREFIX then
+			comms:sendChunksChannel(chunks, name, { prefix = C.LEGACY_MSG_PREFIX })
+		end
 	end
 	if strayChan then
-		if comms:sendChunksChannel(chunks, strayChan) and ns.debugPeer then
-			ns.debugPeer("ver " .. version .. " -> " .. strayChan)
+		if comms:sendChunksChannel(chunks, strayChan) then
+			if C.LEGACY_MSG_PREFIX then
+				comms:sendChunksChannel(chunks, strayChan, { prefix = C.LEGACY_MSG_PREFIX })
+			end
+			if ns.debugPeer then
+				ns.debugPeer("ver " .. version .. " -> " .. strayChan)
+			end
 		end
 		-- Keep membership until the paced queue has flushed the chunk.
 		C_Timer.After(C.VER_PREV_CHANNEL_HOLD, function()
@@ -599,8 +610,10 @@ function Broadcast:tick()
 			local deadline = req.at + C.REQ_DATA_TIMEOUT
 			if streamTotal then
 				req.jitter = req.jitter or (1 + math.random() * C.REQ_DATA_JITTER_PCT)
-				deadline = req.at + (streamTotal / C.SEND_RATE) * req.jitter
-					+ comms:queueDepth() / C.SEND_RATE + C.REQ_DATA_STALL
+				local peerRate = comms:peerSustainedSendRate()
+				local queueRate = comms:sustainedSendRate()
+				deadline = req.at + (streamTotal / peerRate) * req.jitter
+					+ comms:queueDepth() / queueRate + C.REQ_DATA_STALL
 			end
 			if stalled or now > deadline then
 				-- The serve stalled or died; drop the sender's partial
@@ -1061,7 +1074,8 @@ function Broadcast:issueRequest(guid, unitID, now)
 	local req = {
 		state = "contact", at = now, unitID = unitID,
 		medium = contact.medium, target = contact.target,
-		sendDeadline = now + C.REQ_CONTACT_TIMEOUT + comms:queueDepth() / C.SEND_RATE,
+		sendDeadline = now + C.REQ_CONTACT_TIMEOUT
+			+ comms:queueDepth() / comms:sustainedSendRate(),
 		participants = {},
 	}
 
@@ -1395,11 +1409,26 @@ function Broadcast:serveData(serve)
 	end
 	local adapter = ns.getAvailableAdapter()
 	local profile = adapter and adapter:extract(serve.unitID)
-	local encoded = profile and ns.Dialect.encodeProfile(profile.data,
-		ns.Dialect.sendGen(serve.peerGen))
+	-- Bare call: an `and` expression truncates encodeProfile's rawSize.
+	local encoded, rawSize
+	if profile then
+		encoded, rawSize = ns.Dialect.encodeProfile(profile.data,
+			ns.Dialect.sendGen(serve.peerGen))
+	end
 	if not encoded then
 		if ns.statsError then
 			ns.statsError("encode_fail")
+		end
+		return
+	end
+	-- Receivers reject oversized raw payloads, so never queue one.
+	if rawSize and rawSize > C.PROFILE_MAX_RAW then
+		if ns.statsError then
+			ns.statsError("serve_too_large")
+		end
+		if ns.debugPeer then
+			ns.debugPeer("serve " .. (serve.unitID or Util.nameForGuid(serve.subject))
+				.. " refused (raw " .. rawSize .. " bytes)")
 		end
 		return
 	end
@@ -2274,12 +2303,24 @@ function Broadcast:onMessage(raw, context)
 	-- peek first: duplicates and stale copies skip the expensive decode.
 	local result = ns.cache:peek(candidate)
 	if not result then
-		local profileData = ns.Dialect.decodeProfile(msg.data, msg.protoVer)
+		local profileData = ns.Dialect.decodeProfile(msg.data, msg.protoVer, C.PROFILE_MAX_RAW)
 		if not profileData then
 			if ns.statsError then
 				ns.statsError("undecodable")
 			end
 			return -- corrupt or undecodable
+		end
+		-- verifyDataLeg already resolved msg.addon to a loaded adapter.
+		local valid, invalidReason = ns.getAdapter(msg.addon):validateData(profileData)
+		if not valid then
+			if ns.statsError then
+				ns.statsError("invalid_payload")
+			end
+			if ns.debugPeer then
+				ns.debugPeer("data " .. Util.nameForGuid(msg.subject)
+					.. " rejected (" .. tostring(invalidReason or "invalid") .. ")")
+			end
+			return -- malformed shape: never cached, never injected
 		end
 		candidate.data = profileData
 		result = ns.cache:tryStore(candidate)
@@ -3220,11 +3261,12 @@ function About:onMessage(ctl, msg, context)
 
 		request.route, request.encodedLen = route, encodedLen
 		request.phase = "loading"
-		-- Bound the whole drain: queue wait + expected chunks at SEND_RATE
-		-- plus a stall grace, the same shape the profile exchange uses.
+		-- Bound the whole drain: local queue wait at the active rate,
+		-- remote chunks at the conservative peer rate, plus a stall grace.
 		local expectedChunks = math.ceil((encodedLen + C.ABOUT_ENVELOPE_OVERHEAD) / C.CHUNK_SIZE)
 		request.loadUntil = GetTime()
-			+ (ns.comms:queueDepth() + expectedChunks) / C.SEND_RATE
+			+ ns.comms:queueDepth() / ns.comms:sustainedSendRate()
+			+ expectedChunks / ns.comms:peerSustainedSendRate()
 			+ C.ABOUT_STALL
 
 		if ns.debugAbout then

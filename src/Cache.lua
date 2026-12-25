@@ -50,6 +50,57 @@ local function isExpired(entry, now)
 	return (now - entry.added) > C.CACHE_TTL
 end
 
+--- Evict the lowest-claim record when db.seen exceeds SEEN_CAP.
+--- Called on the create path only.
+local function capSeen(db)
+	local count, oldest, oldestAt = 0, nil, math.huge
+	for guid, rec in pairs(db.seen) do
+		count = count + 1
+		if rec.at < oldestAt then
+			oldestAt, oldest = rec.at, guid
+		end
+	end
+	if count > C.SEEN_CAP then
+		db.seen[oldest] = nil
+		if ns.debugSeen then
+			ns.debugSeen("cap: evicted " .. tostring(oldest)
+				.. " (at " .. tostring(oldestAt) .. ")")
+		end
+	end
+end
+
+--- Drop the lowest-claim records until db.seen holds at most SEEN_CAP.
+--- One O(n) pass and sort; runs only when a sweep pass counts it over cap.
+--- @return number Records dropped (0 when at or under the cap).
+local function evictToCap(seen)
+	local guids, ats = {}, {}
+	local n = 0
+	for guid, rec in pairs(seen) do
+		n = n + 1
+		guids[n] = guid
+		ats[n] = rec.at
+	end
+	local excess = n - C.SEEN_CAP
+	if excess <= 0 then
+		return 0
+	end
+	local order = {}
+	for i = 1, n do
+		order[i] = i
+	end
+	table.sort(order, function(a, b)
+		return ats[a] < ats[b]
+	end)
+	for i = 1, excess do
+		seen[guids[order[i]]] = nil
+	end
+	if ns.debugSeen then
+		ns.debugSeen(("cap: swept %d records (%d -> %d)"):format(
+			excess, n, C.SEEN_CAP))
+	end
+	return excess
+end
+
 --- The freshness floor for a subject: the persisted record's as-of claim,
 --- else the register's last-seen stamp. The record wins because TRP3
 --- re-stamps profile.time on every bind, including our own injections.
@@ -67,20 +118,23 @@ end
 
 --- Advance the persisted freshness record for a subject. Called on NEW,
 --- UPDATED and REFRESHED results; never on rejects.
-function Cache:noteSeen(candidate)
-	local db = ns.db
+--- @param candidate table The accepted store's candidate.
+--- @param db table? Defaults to ns.db; seentest passes a synthetic one.
+function Cache:noteSeen(candidate, db)
+	db = db or ns.db
 	if not db or not candidate.guid then
 		return
 	end
 	db.seen = db.seen or {}
-	local rec = db.seen[candidate.guid]
-	if not rec then
-		rec = { at = 0 }
-		db.seen[candidate.guid] = rec
-	end
 	-- Clamp to now+skew: a claim cannot legitimately come from the future.
 	local at = math.min(candidate.originTime or 0, time() + C.FRESHNESS_SKEW)
-	if at > rec.at then
+	local rec = db.seen[candidate.guid]
+	if not rec then
+		-- Created with its real claim: an at=0 record evicts itself at cap.
+		rec = { at = at }
+		db.seen[candidate.guid] = rec
+		capSeen(db)
+	elseif at > rec.at then
 		rec.at = at
 	end
 	if candidate.unitID and candidate.unitID ~= "" then
@@ -222,34 +276,168 @@ function Cache:clear()
 	return n
 end
 
+-- Sliced seen-record sweep: the record count is unbounded (one per subject
+-- ever accepted), so the per-record register reads drain SEEN_SWEEP_SLICE
+-- per frame instead of one full pass per sweep tick.
+local seenSweepKeys = nil -- snapshot of db.seen keys, or nil when idle
+local seenSweepPos = 1
+local seenSweepCount = 0 -- records visited by the pass in flight
+local seenSweepTarget = nil -- test override: the pass sweeps this table
+
+-- Hoisted reschedule closure so the timer allocates nothing per slice.
+local stepSeenSweep
+
+--- One slice of the pass; throws propagate to the crash-safe wrapper.
+local runSweepSlice
+runSweepSlice = function()
+	if ns.Util.isPaused() then
+		seenSweepKeys = nil -- dropped, the next sweep restarts
+		seenSweepTarget = nil
+		return
+	end
+	local seen = seenSweepTarget or (ns.db and ns.db.seen)
+	if not seen then
+		seenSweepKeys = nil
+		seenSweepTarget = nil
+		return
+	end
+	local budget = C.SEEN_SWEEP_SLICE
+	local n = #seenSweepKeys
+	while budget > 0 and seenSweepPos <= n do
+		local guid = seenSweepKeys[seenSweepPos]
+		seenSweepPos = seenSweepPos + 1
+		budget = budget - 1
+		local rec = seen[guid]
+		if rec then
+			seenSweepCount = seenSweepCount + 1
+			-- Test passes skip reconciliation. Synthetic records have no
+			-- register entry and would all drop as register-dead.
+			if not seenSweepTarget then
+				local adapter = (rec.addon and ns.getAdapter(rec.addon))
+					or ns.getAvailableAdapter()
+				if adapter and adapter:isAvailable() and rec.unitID
+					and rec.unitID ~= adapter:getPlayerUnitID()
+				then
+					local meta = adapter:profileMeta(rec.unitID)
+					if not meta then
+						seen[guid] = nil
+					elseif rec.pid ~= meta.pid then
+						rec.pid = meta.pid
+						rec.at = meta.at or rec.at
+					end
+				end
+			end
+		end
+	end
+	if seenSweepPos <= n then
+		C_Timer.NewTimer(0, stepSeenSweep)
+	else
+		-- State clears before the eviction so a throw cannot leak the
+		-- test override.
+		seenSweepKeys = nil
+		seenSweepTarget = nil
+		if seenSweepCount > C.SEEN_CAP then
+			evictToCap(seen)
+		end
+	end
+end
+
+stepSeenSweep = function()
+	if not seenSweepKeys then
+		return
+	end
+	-- A slice that throws must not strand the pass: the busy-guard would
+	-- skip every future sweep for the rest of the session.
+	local ok, err = pcall(runSweepSlice)
+	if not ok then
+		seenSweepKeys = nil
+		seenSweepTarget = nil
+		geterrorhandler()(err)
+	end
+end
+
 --- Drop freshness records whose unit the register no longer holds a profile
 --- for, so they follow the user's purges. Records with no loaded adapter are
 --- kept: no adapter is not proof of absence. A changed register profileID
 --- means the subject switched profiles; the record re-anchors to its stamp.
+--- Drains SEEN_SWEEP_SLICE records per frame; a pass in flight wins over a
+--- restart.
 function Cache:sweepSeen()
 	if ns.Util.isPaused() then
 		return
 	end
 
 	local seen = ns.db and ns.db.seen
-	if not seen then
+	if not seen or seenSweepKeys then
 		return
 	end
-	for guid, rec in pairs(seen) do
-		local adapter = (rec.addon and ns.getAdapter(rec.addon))
-			or ns.getAvailableAdapter()
-		if adapter and adapter:isAvailable() and rec.unitID
-			and rec.unitID ~= adapter:getPlayerUnitID()
-		then
-			local meta = adapter:profileMeta(rec.unitID)
-			if not meta then
-				seen[guid] = nil
-			elseif rec.pid ~= meta.pid then
-				rec.pid = meta.pid
-				rec.at = meta.at or rec.at
-			end
-		end
+	local n = 0
+	local keys = {}
+	for guid in pairs(seen) do
+		n = n + 1
+		keys[n] = guid
 	end
+	if n == 0 then
+		return
+	end
+	seenSweepKeys = keys
+	seenSweepPos = 1
+	seenSweepCount = 0
+	C_Timer.NewTimer(0, stepSeenSweep)
+end
+
+--- Diagnostics: run the create-path cap check against `db` (seentest only).
+function Cache:_capSeen(db)
+	capSeen(db)
+end
+
+--- Diagnostics: run the real create path against `db` (seentest only).
+function Cache:_noteSeen(candidate, db)
+	self:noteSeen(candidate, db)
+end
+
+--- Diagnostics: trim `seen` down to SEEN_CAP (seentest only).
+--- @return number Records dropped.
+function Cache:_evictToCap(seen)
+	return evictToCap(seen)
+end
+
+--- Test hook: run one sliced count+cap pass against `target`, skipping the
+--- register reconciliation. db.seen is never read or written.
+--- @return boolean, number|string Started plus record count, or false plus reason.
+function Cache:sweepSeenTest(target)
+	if seenSweepKeys or seenSweepTarget then
+		return false, "busy"
+	end
+	if type(target) ~= "table" then
+		return false, "no target"
+	end
+	local n = 0
+	local keys = {}
+	for guid in pairs(target) do
+		n = n + 1
+		keys[n] = guid
+	end
+	if n == 0 then
+		return false, "empty"
+	end
+	seenSweepTarget = target
+	seenSweepKeys = keys
+	seenSweepPos = 1
+	seenSweepCount = 0
+	C_Timer.NewTimer(0, stepSeenSweep)
+	return true, n
+end
+
+--- Whether a seentest sweep pass is in flight.
+function Cache:sweepTestBusy()
+	return seenSweepTarget ~= nil
+end
+
+--- Force-clear a stuck seentest pass.
+function Cache:sweepTestAbort()
+	seenSweepKeys = nil
+	seenSweepTarget = nil
 end
 
 --- Remove all expired entries. Invoked on a timer; safe to call manually.
