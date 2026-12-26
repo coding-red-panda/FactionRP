@@ -1,5 +1,81 @@
 ﻿# FactionRP Changelog
 
+## 0.5.2
+
+### Added
+- Chomp is now embedded (with ChatThrottleLib and CallbackHandler-1.0), so
+  throttled sends no longer depend on another add-on shipping it. The raw
+  `SendAddonMessage`/`SendGameData` fallbacks are gone with it.
+- `/frp seentest [records]` self-tests the db.seen cap end-to-end on
+  synthetic records (db.seen is never touched: same-frame no-touch
+  brackets on every synchronous probe, plus a leak fingerprint at
+  summary), with per-phase timing that separates generator cost from the
+  eviction feature, including the real create path at cap. Seen-cap
+  evictions log under the `cache` debug category.
+- `/frp codec` now also verifies the inbound payload-validation gate
+  against known-good and known-malformed payload shapes.
+
+### Changed
+- Updated prefix from `FactionRP` to `FRP` to reduce wire overhead.
+  This *will* break compatibility with older versions. Update your shit. :gun:
+- FRP now has a bucket capacity of ~10msg/s which it tracks independently,
+  that will allow smaller profiles to send faster and help bound FRP's send
+  rate so it's less likely to be throttled.
+- You now have to be IC to pull profile data with FRP. You do not have to
+  be IC to serve it. Requests made while OOC are skipped rather than
+  queued. `/frp iccheck` toggles the check (on by default) if
+  you'd rather pull while OOC.
+- Register feedback no longer pays a full profile extraction to discover
+  nothing changed. A cheap register version probe skips the section copy
+  when the content version is unchanged (hover/selection and TRP3 update
+  events for subjects other than yourself).
+- The persisted freshness-record sweep now drains a slice per frame
+  instead of scanning the whole record table in one pass, and surfaces
+  slice faults through the error handler instead of stranding the sweep.
+- You can now hold up to 20,000 persisted freshness records, and overflow
+  evicts the lowest-claim ones. If you (somehow, idk how) managed to exceed
+  that already, FRP will sweep those away when you log in or reload.
+- Inbound profile payloads are now properly validated before they are cached
+  or registered, meaning malformed shapes will be dropped instead of causing errors
+  or corrupting your profile registry.
+- Servers now refuse to serve profiles whose serialized size exceeds the
+  inbound raw-size cap, instead of queueing a serve every updated receiver
+  would reject after decompression.
+- Data legs are now participant-bound, so we no longer accept subject data from randos
+  who didn't engage with us. Previously, as long as subject envelope was sane,
+  we just ate the stranger candy.
+- No longer shows the "Go IC" tooltip hint for subjects TRP3 pulls
+  natively (club mates, BNet friends, groupmates); TRP3 does that
+  already.
+- Common contacts are now skipped at pick time too, not just at request
+  time, so the "Requesting profile in Ns" countdown no longer arms (or
+  sits dead) for subjects we were never going to pull. Guild membership
+  is checked directly on the selected unit, so stale club roster data
+  cannot let a guildmate pull through.
+- Stale relays can no longer nuke your held Abouts. Serves are just refused
+  now if they're older than what we've got and carry no content.
+
+### Bug Fixes
+- Fixed issue where progress bar didn't progress on about button.
+- Fixed Battle.net presence churn (zone changes, status updates) forcing
+  full account-list re-enumeration at the probe-tick cadence. The
+  online-account memo is now governed by its TTL alone; only
+  `BN_DISCONNECTED` clears it early.
+- Inbound profile payloads are now size-bounded before deserialization,
+  matching the bound the About exchange already applied.
+- A fault in one event handler no longer suppresses the other handlers
+  registered for the same event.
+- Fixed issue where FRP would incorrectly try to pull BNet and guild profiles.
+  That's TRP's domain, and we leave that shit alone.
+
+### Removed
+- Protocol generation 5 support dropped. The LibSerialize dialect and the
+  `frp5comms` legacy bridge are gone, and LibSerialize is no longer bundled.
+  Generation-5 envelopes are now rejected at the protocol floor like any
+  other amputated generation.
+- The stray-channel version announcement moved from `frp3comms` to
+  `frp5comms`.
+
 ## 0.5.1
 
 ### Added
@@ -8,7 +84,7 @@
   Added a button to the About tabs of x-fac profiles which you can click to request a person's About page.
   This is a very experimental feature, and it will not pull someone's profile if it's too large.
   If you pull someone's About page, it will be remembered for a while and you will not be able to
-  pull it again for a while.
+  pull it again until the cooldown has expired.
   There are a bazillion reasons why this would fail, **MOST OF THEM INTENDED,** so failure to pull
   is not necessarily a bug.
 

@@ -12,6 +12,10 @@ ns.Comms = Comms
 
 local bnKeys = {} -- [gameAccountID] = "bn:<id>" senderKey (persistent)
 
+local function usableSendBudget(budget)
+	return math.max(0, budget - C.SEND_BUCKET_RESERVE)
+end
+
 local function noteRestrictedResponses()
 -- //edit:we may drop the answer during our own loading. Keep the contact later
 	if not ns.broadcast then
@@ -33,7 +37,9 @@ function Comms:init()
 	-- Slot for About data chunks.
 	-- Only consumed while queue is empty.
 	self.aboutSend = nil
-	self.sendCredit = 0 -- token bucket: chunks release at C.SEND_RATE/sec
+	self.sendCredit = 0 -- legacy fixed-rate credit
+	self.sendBudget = 0
+	self.sendBudgetAt = GetTime()
 	self.descAcquire, self.descRelease = ns.Util.newPool(C.POOL_SEND_DESC)
 	self.messageHandler = nil -- set by Broadcast: fn(rawMessage, context)
 	self.started = false
@@ -117,19 +123,13 @@ function Comms:start()
 		self:onWhisperError(message)
 	end)
 
-	-- Every presence event refreshes the account memo, but only an account
-	-- coming online re-opens probing; INFO_CHANGED/FRIENDLIST_UPDATE fire
-	-- on zone churn and would resurrect ignored accounts before their TTL.
-	local function onFriendPresence()
-		self.bnetAcctMemo.at = 0
-	end
 	-- A friend coming online earns a fresh probe slate on just their WoW
-	-- game account — one login must not un-ignore everyone else. The event
-	-- carries friendId (a bnet account id); resolve it to the online
-	-- gameAccountID. Unresolvable lookups leave ignores alone — the TTL
-	-- decay path still applies.
+	-- game account, so one login must not un-ignore everyone else. The
+	-- event carries friendId (a bnet account id); resolve it to the online
+	-- gameAccountID. Unresolvable lookups leave ignores alone, the TTL
+	-- decay path still applies. The account memo is TTL-governed only
+	-- (bnetAccounts); presence events do not invalidate it.
 	local function onFriendOnline(_, friendId)
-		self.bnetAcctMemo.at = 0
 		local ok, info = pcall(C_BattleNet.GetAccountInfoByID, friendId)
 		local acct = ok and ns.Util.fieldsUsable(info, "gameAccountInfo")
 			and info.gameAccountInfo or nil
@@ -142,8 +142,6 @@ function Comms:start()
 		end
 	end
 	ns.RegisterEvent("BN_FRIEND_ACCOUNT_ONLINE", onFriendOnline)
-	ns.RegisterEvent("BN_FRIEND_INFO_CHANGED", onFriendPresence)
-	ns.RegisterEvent("FRIENDLIST_UPDATE", onFriendPresence)
 	ns.RegisterEvent("BN_DISCONNECTED", function()
 		for id in pairs(self.bnetPeers) do
 			self.bnetPeers[id] = nil
@@ -480,6 +478,33 @@ function Comms:queueDepth()
 	return q.tail - q.head + 1
 end
 
+--- Accrue send budget by elapsed time, capped at the per-prefix allowance.
+function Comms:updateSendBudget()
+	local now = GetTime()
+	self.sendBudget = math.min(C.SEND_BUCKET_CAP,
+		self.sendBudget + (now - self.sendBudgetAt) * C.SEND_BUCKET_REFILL)
+	self.sendBudgetAt = now
+end
+
+--- Current usable send budget in whole-and-fractional messages.
+function Comms:wireBudget()
+	self:updateSendBudget()
+	return usableSendBudget(self.sendBudget)
+end
+
+--- Sustained drain rate for queue-wait estimates in the active send mode.
+function Comms:sustainedSendRate()
+	if C.SEND_BUCKET_ENABLED then
+		return C.SEND_BUCKET_REFILL
+	end
+	return C.SEND_RATE
+end
+
+--- Conservative sustained rate for a peer that may use either send mode.
+function Comms:peerSustainedSendRate()
+	return math.min(C.SEND_RATE, C.SEND_BUCKET_REFILL)
+end
+
 --- Queue a send descriptor for paced delivery.
 function Comms:enqueue(desc)
 	if ns.Util.isPaused() then
@@ -495,8 +520,9 @@ function Comms:enqueue(desc)
 	end
 end
 
---- Dispatch a queued descriptor through Chomp (or the raw fallback),
---- recording stats hooks. The descriptor is released after dispatch.
+--- Dispatch a queued descriptor through Chomp, recording stats hooks. The
+--- descriptor is released after dispatch.
+--- @return boolean Whether the chunk was handed to Chomp.
 function Comms:sendDescriptor(desc)
 	if not desc or ns.Util.isPaused() then
 		return
@@ -567,7 +593,6 @@ function Comms:sendDescriptor(desc)
 		request.at = request.sentAt
 	end
 
-	local chomp = AddOn_Chomp
 	local prefix = desc.prefix or self.prefix
 	if desc.aboutFrame then
 		desc.aboutFrame.sentAt = GetTime()
@@ -577,31 +602,28 @@ function Comms:sendDescriptor(desc)
 		end
 	end
 	if desc.mode == "bnet" then
-		-- BNet sends share ChatThrottleLib's queue via Chomp when present.
-		if chomp and chomp.BNSendGameData then
-			chomp.BNSendGameData(desc.target, prefix, text, "LOW")
-			return
-		end
-		C_BattleNet.SendGameData(desc.target, prefix, text)
-		return
+		-- BNet sends share ChatThrottleLib's queue via Chomp.
+		AddOn_Chomp.BNSendGameData(desc.target, prefix, text, "LOW")
+		return true
 	end
 	-- Chomp coalesces our sends into ChatThrottleLib's global queues. Raw
 	-- SendAddonMessage bursts can stall other addons' CHANNEL sends
 	-- (TRP3's unthrottled C_SCAN map-scan requests, notably).
-	if chomp and chomp.SendAddonMessage then
-		chomp.SendAddonMessage(prefix, text, desc.kind, desc.target, "LOW")
-		return
-	end
-	C_ChatInfo.SendAddonMessage(prefix, text, desc.kind, desc.target)
+	AddOn_Chomp.SendAddonMessage(prefix, text, desc.kind, desc.target, "LOW")
+	return true
 end
 
---- Release queued sends at C.SEND_RATE chunks/second via a fractional
---- token bucket. Credit caps at one send's worth so an idle queue cannot
---- bank an unbounded burst; the 1e-6 tolerance absorbs float accrual.
+--- Release queued sends through the active outbound limiter. The bucket
+--- mode mirrors the per-prefix allowance; legacy mode releases SEND_RATE
+--- chunks/second. The 1e-6 tolerance absorbs float accrual.
 function Comms:flushQueue()
 	self:updateActivityState()
 	if ns.about then
 		ns.about:tick()
+	end
+	local useBucket = C.SEND_BUCKET_ENABLED
+	if useBucket then
+		self:updateSendBudget()
 	end
 	-- Hold all sends while restricted; the queue drains after. On entry,
 	-- drop partial inbound buffers: their missing chunks can never arrive.
@@ -620,9 +642,13 @@ function Comms:flushQueue()
 	end
 	local q = self.queue
 	local head = q.head
-	self.sendCredit = math.min(self.sendCredit + C.SEND_RATE * C.SEND_INTERVAL, math.max(C.SEND_RATE, 1))
+	if not useBucket then
+		self.sendCredit = math.min(self.sendCredit + C.SEND_RATE * C.SEND_INTERVAL, math.max(C.SEND_RATE, 1))
+	end
 	local sent = 0
-	while (self.sendCredit - sent) >= (1 - 1e-6) do
+	while (useBucket and usableSendBudget(self.sendBudget) >= (1 - 1e-6))
+		or (not useBucket and (self.sendCredit - sent) >= (1 - 1e-6))
+	do
 		local desc
 		if head <= q.tail then
 			desc = q[head]
@@ -640,14 +666,19 @@ function Comms:flushQueue()
 		-- popped, an uncaught error leaves head pointing at a hole and the
 		-- queue spins nil descriptors on every later tick. Report through
 		-- the normal error channel, then keep draining.
-		local ok, err = pcall(self.sendDescriptor, self, desc)
+		local ok, handedOff = pcall(self.sendDescriptor, self, desc)
 		if not ok then
-			geterrorhandler()(err)
+			geterrorhandler()(handedOff)
 		end
 		self.descRelease(desc)
+		if useBucket and handedOff then
+			self.sendBudget = self.sendBudget - 1
+		end
 		sent = sent + 1
 	end
-	self.sendCredit = self.sendCredit - sent
+	if not useBucket then
+		self.sendCredit = self.sendCredit - sent
+	end
 	q.head = head
 	if head > q.tail then
 		-- Queue drained: reset indices to keep the array small.
@@ -661,7 +692,8 @@ end
 --- @param text   string The chunk.
 --- @param kind   string "CHANNEL" | "PARTY" | "RAID" | "INSTANCE_CHAT" | "WHISPER".
 --- @param target any    Channel index (for CHANNEL) or player name (for WHISPER).
---- @param meta   table? About leg bookkeeping { owner, route, frame, verb, id }.
+--- @param meta   table? Transport metadata: About leg bookkeeping
+---   { owner, route, frame, verb, id } and optional prefix override.
 --- @return table The queued descriptor (callers may stamp leg-completion fields).
 --- Build a pooled send descriptor without queueing it.
 function Comms:makeDesc(text, mode, kind, target, meta)
@@ -672,6 +704,7 @@ function Comms:makeDesc(text, mode, kind, target, meta)
 	desc.target = target
 	desc.enqueuedAt = GetTime()
 	if meta then
+		desc.prefix = meta.prefix
 		desc.aboutOwner, desc.aboutRoute, desc.aboutFrame =
 			meta.owner, meta.route, meta.frame
 		desc.aboutVerb, desc.aboutId = meta.verb, meta.id
@@ -851,7 +884,8 @@ function Comms:eachBNetGameAccount(callback)
 end
 
 --- Online WoW Battle.net game account ids, memoized for C.BNET_MEMO
---- seconds; enumeration allocates client tables per account.
+--- seconds; enumeration allocates client tables per account. Refreshed
+--- by TTL expiry and BN_DISCONNECTED only.
 --- @return table List of gameAccountIDs (do not mutate, shared reference).
 function Comms:bnetAccounts()
 	local memo = self.bnetAcctMemo

@@ -7,8 +7,9 @@ live in `src/Constants.lua`.
 
 ## Transport
 
-All traffic uses the addon-message prefix `FactionRP` (`C.MSG_PREFIX`, ≤16
-bytes) and travels over these mediums:
+Protocol traffic uses the addon-message prefix `FRP` (`C.MSG_PREFIX`, ≤16
+bytes), apart from the one-way legacy `VER` copy described below, and travels
+over these mediums:
 
 | Medium     | API path                                         | Reach                        |
 |------------|--------------------------------------------------|------------------------------|
@@ -19,12 +20,18 @@ bytes) and travels over these mediums:
 The send primitives accept group kinds (`PARTY`/`RAID`/`INSTANCE_CHAT`) but
 nothing uses them — group comms are TRP3's domain.
 
+`FactionRP` (`C.LEGACY_MSG_PREFIX`) was the transport prefix before it was
+shortened. Current clients do not accept legacy-prefix traffic; outbound
+`VER` announcements are duplicated onto it only so pre-shortening clients
+still receive an update notice. Setting `C.LEGACY_MSG_PREFIX` to nil retires
+those duplicates after the transition.
+
 `frpcomms` is an ordinary custom chat channel (like `/1`), joined via
 `JoinTemporaryChannel`. Its name is fixed since generation 6: the
 generation travels inside the envelope now, so all future generations
 share one channel instead of minting a fresh `frp<N>comms` per bump.
 While a previous generation's dialect is still supported, its old channel
-is also joined (`C.LEGACY_CHANNELS`, currently `frp5comms`) — channel
+is also joined (`C.LEGACY_CHANNELS`, currently empty) — channel
 REQs broadcast there in the matching dialect so the older fleet keeps
 serving and being served during the transition. Deleting a dialect's
 entry retires its bridge.
@@ -52,9 +59,9 @@ anything on behalf of another. `REQ`s are broadcast only as a fallback,
 once per request and only for stranger subjects (see "The pull exchange");
 a channel answer can only be a faction-mate's cached copy.
 
-Sends are routed through AddOn_Chomp's `SendAddonMessage`/`BNSendGameData`
-when available (raw ChatThrottleLib passthrough — the prefix and text reach
-receivers unwrapped), falling back to the raw APIs.
+Sends are routed through the embedded Chomp's
+`SendAddonMessage`/`BNSendGameData` (raw ChatThrottleLib passthrough — the
+prefix and text reach receivers unwrapped).
 
 ## Message envelope
 
@@ -126,8 +133,14 @@ still counted in inbound byte stats, it just never reaches the assembler.
 
 - **Data envelopes**: `data` is the dialect-serialized, deflate-compressed,
   NUL-escaped profile table `{ profileID, sections, clientInfo }` —
-  LibSerialize under dialect 5, native `C_EncodingUtil` CBOR under
-  dialect 6.
+  native `C_EncodingUtil` CBOR under dialect 6.
+  The decompressed payload is size-checked before deserialization
+  (`PROFILE_MAX_RAW`): the chunk cap bounds compressed bytes only, and
+  deflate expansion is unbounded — ~100 MB of zeros inflates from ~97 KB,
+  so a hostile leg under the chunk cap can force a ~100 MB inflate before
+  the check rejects it. The client API has no bounded or streaming
+  inflate, so that residual is accepted. Servers apply the same bound
+  before serving and refuse rather than queue a guaranteed reject.
 - **Control envelopes**: `subject` is `_frp`; `data` is plain text
   `FRP1 <verb> <args>` per the negotiated dialect's verb schema.
 
@@ -153,8 +166,16 @@ chunks are dropped without consequence to the sender — buggy is not hostile.
 
 Every outbound chunk — data or control — queues through a paced send queue:
 
-- **Rate**: `C.SEND_RATE` chunks per second (the single outbound dial),
-  released on a `C.SEND_INTERVAL` tick via a fractional token bucket.
+- **Budget mode** (default): a per-prefix token bucket with
+  `SEND_BUCKET_CAP` burst capacity refilling at `SEND_BUCKET_REFILL`
+  messages per second. `SEND_BUCKET_RESERVE` is held back as timing slack,
+  so the defaults permit a 9-chunk burst and a sustained 1 chunk/second.
+  The local budget starts empty at addon load because the real remaining
+  allowance is not queryable; it refills by elapsed time even while sends
+  are held.
+- **Legacy mode**: setting `SEND_BUCKET_ENABLED = false` restores the old
+  fixed-rate limiter, `C.SEND_RATE` chunks per second released on a
+  `C.SEND_INTERVAL` tick.
 - **Bound**: `C.SEND_QUEUE_CAP` chunks. A *leg* (one message to one
   destination) that cannot fit entirely is dropped whole — partial legs only
   produce guaranteed-incomplete messages downstream.
@@ -246,10 +267,12 @@ any parseable inbound message → confirmed (BNET_CONFIRM_TTL)
   `BN_FRIEND_ACCOUNT_ONLINE` clears
   the ignore *of the account that logged in* (resolved friendId →
   gameAccountInfo) with a fresh probe slate — other accounts' ignores stay
-  put. `BN_FRIEND_INFO_CHANGED`/`FRIENDLIST_UPDATE` merely invalidate the
-  online-account memo (they fire on zone/status churn and would otherwise
-  resurrect ignored accounts before their TTL). `BN_DISCONNECTED` wipes
-  the map.
+  put. `BN_DISCONNECTED` wipes the map. The online-account memo is
+  TTL-governed only (`BNET_MEMO`); presence events
+  (`BN_FRIEND_INFO_CHANGED`/`FRIENDLIST_UPDATE`) do not invalidate it.
+  They fire on zone/status churn, and invalidating on each drove
+  re-enumeration at the probe-tick cadence instead of the memo baseline
+  (issue #103). Stale presence in the memo is accepted by design.
 - **Data and REQ legs on BNet go to confirmed accounts only.**
 
 Whisper peers (cross-faction club members) use the same probe/confirm/ignore
@@ -298,28 +321,37 @@ version — a `VER <addonVer>` control chunk (addonVer read from the
 .toc's `## Version:` via `C_AddOns.GetAddOnMetadata`) on every channel it
 sits on (no BNet/whisper legs): the unified `frpcomms` plus each joined
 legacy channel, so every still-supported generation hears it in the
-frozen handshake form. Amputated generations get one courtesy notice too:
+frozen handshake form. The most recently amputated generation gets one
+courtesy notice too:
 the broadcast joins the pinned stray channel
-(`C.VER_STRAY_CHANNEL`, currently `frp3comms`) just long enough to
+(`C.VER_STRAY_CHANNEL`, currently `frp5comms`) just long enough to
 launch the chunk there — membership is dropped `VER_PREV_CHANNEL_HOLD`
-later. The pin targets proto-3 stragglers specifically: proto-4 was
-deliberately starved, not just superseded, so its channel is never
-revisited. Stray-generation clients accept a higher-generation `VER`
+later. Generations older than the pinned one get no notice at all.
+Stray-generation clients accept a higher-generation `VER`
 (their gate only rejects *lower* generations), so the notice still
 reaches them. Repoint `VER_STRAY_CHANNEL` on every `PROTO_MAJOR` bump
-that strands a channel. A receiver that hears a newer version
-than its own prints a chat notice that it is outdated. Notices are deduped by
-the highest version already announced that session, so a wave of peers
-logging in cannot spam the chat; `/frp status` shows the newest version
-announced by any peer. No reply is ever sent — discovery/backpressure is not
-the goal, awareness is.
+that strands a channel. While `C.LEGACY_MSG_PREFIX` is set, every channel
+launch carries the same `VER` chunk twice: once on the current `FRP` prefix
+and once on the pre-shortening `FactionRP` prefix. The legacy copy is
+strictly a one-way migration notice; legacy-prefix replies and data are not
+accepted. A receiver that hears a
+newer version than its own prints a chat notice that it is outdated.
+Notices are deduped by the highest version already announced that session,
+so a wave of peers logging in cannot spam the chat; `/frp status` shows the
+newest version announced by any peer. No reply is ever sent —
+discovery/backpressure is not the goal, awareness is.
 
 ## The pull exchange
 
 Profiles move on demand. A pull is triggered when the user mouseovers or
 targets an opposite-faction player whose profile we do not hold fresh.
-Requests are **serial**: at most one subject is in flight, and each subject
-is tried against exactly one contact. Picks come from per-tier shuffled
+Pulls only run while the player is in character — requested while out of
+character they are skipped rather than queued, and the tooltip indicator
+explains the gate. The gate is user-toggleable:
+`/frp iccheck off` (persisted in `FactionRPDB.icCheck`) lets pulls run
+while OOC. Requests are **serial**: at most
+one subject is in flight, and each subject is tried against exactly one
+contact. Picks come from per-tier shuffled
 decks so every contact serves at most one request per cycle:
 
 1. confirmed BNet peers (subject-first when the subject themselves is a
@@ -353,10 +385,13 @@ profile; an ungranted pendingServe expires via `SERVE_TIMEOUT`. The window
 is bounded
 by a stall watch — no chunk from the grantee for `REQ_DATA_STALL`
 ends it early — and by a deadline that starts as `REQ_DATA_TIMEOUT`
-and recomputes once the serve's first chunk lands: `total / SEND_RATE`
-scaled by a per-request upward jitter (`REQ_DATA_JITTER_PCT`, up to +25%)
-plus queued-traffic headroom and a stall-length grace. A serve that keeps
-landing chunks gets the time its own size provably needs.
+and recomputes once the serve's first chunk lands: `total` divided by the
+conservative peer sustained rate, scaled by per-request upward jitter
+(`REQ_DATA_JITTER_PCT`, up to +25%) plus queued-traffic headroom and a
+stall-length grace. The peer rate is the slower of the legacy fixed rate and
+the budget refill rate, so peers in either send mode remain inside the
+deadline. A serve that keeps landing chunks gets the time its own size
+provably needs.
 
 **Channel fallback.** When the unicast leg fails — no reachable contact,
 a silent contact, or a serve that stalled or expired — the subject gets
@@ -400,8 +435,8 @@ listeners                                channel requester (fallback)
 The broadcast is spent at most once per request (`channeled` flag): a
 channel-granted serve that stalls drops the subject to cooldown. A server
 whose grant already failed us is excluded from a rebroadcast. The extra
-`dirSeenAt` ACK field is optional on the wire — older proto-5 ACKs simply
-arrive without it, and older requesters ignore it. Broadcast `REQ`s from
+`dirSeenAt` ACK field is optional on the wire — senders may omit it and
+receivers tolerate its absence. Broadcast `REQ`s from
 fanout-era builds are still answered with the same freshness and serve
 rules (they just hit the per-requester channel throttle harder).
 
@@ -423,11 +458,18 @@ rules (they just hit the per-requester channel throttle harder).
   interruption credit). The tooltip indicator reports request state:
   "Requesting profile in Ns" while the countdown runs, "Please wait... N%"
   while a serve is in flight, "No response. Try again in Ns" after a
-  contact-silent failure inside `REQ_COOLDOWN`.
-- Skip if the subject shares a club with us (community or guild): the RP
-  AddOn's own cross-faction whisper query already pulls that profile on
-  mouseover/target — a `REQ` would duplicate the native pull, whose landing
-  fills our cache via the received listener anyway.
+  contact-silent failure inside `REQ_COOLDOWN`, and "Go IC to request the
+  profile." while the player is OOC.
+- Subjects with a native pull path — shared club, BNet friend, or group
+  member — are filtered at selection, before the countdown arms or any
+  REQ schedules. Guild membership is checked directly on the selected
+  unit before the club roster is consulted. The RP AddOn's own query on
+  the same mouseover/target already pulls them (TRP3's vernum exchange,
+  deliverable over the shared club's cross-faction whisper route or
+  Chomp's automatic BNet reroute for friends) — a `REQ` would duplicate
+  the native pull, whose landing fills our cache via the received listener
+  anyway. The indicator stays silent for them too: no countdown, no Go-IC
+  hint.
 - Pending subjects queue dedup'd (`REQ_BACKLOG_CAP`=8, oldest dropped on
   overflow) and are re-validated on release — a subject cached or served
   while waiting never sends.
@@ -448,12 +490,18 @@ rules (they just hit the per-requester channel throttle harder).
   locally before broadcasting: the honest (possibly stale) originTime is
   a floor the mesh can only beat, and the pull yields content even when
   the mesh misses.
-- Data received for a pending subject completes the request from any
-  source.
+- Data received for a pending subject completes the request, whichever
+  participant it came from.
 - **Data leg gate.** A data envelope is only honoured when it could be a
   serve we asked for: it must arrive on `WHISPER` or `BNET` (`sendToPeer`
   emits nothing else), its subject must be a guid we requested this session
-  (pending or `recentReqs`), its `addon` must map to a loaded adapter, and
+  (pending or `recentReqs`), and its sender must be a peer that pull
+  actually engaged — the REQ'd contact, a sampled mesh member, or an
+  `ACK` offerer, the grantee included. The participant set rides the
+  request and is kept for the `recentReqs` cooldown so a late serve still
+  lands; a BNet identity also records its character name where the account
+  resolves, so a serve crossing to the whisper leg still matches. Its
+  `addon` must map to a loaded adapter, and
   its asserted `unitID` must agree — case-insensitively — with every claim
   we hold for the subject GUID (cache entry, client player-info, club
   roster, persisted `seen` record, the pending request, and the wire claim
@@ -590,6 +638,14 @@ re-enter after a restart once a fresher copy has landed.
   which can bypass observable events), and a record whose register-bound
   profileID has changed re-anchors `at` to the register's stamp — the
   subject switched profiles, so the old lineage's floor is released.
+- Records cap at `SEEN_CAP`: overflow evicts the lowest-claim record, on
+  the create path and from the sweep when a pass counts the table over cap
+  (self-corrects a table persisted past the cap). A pathological flood
+  cannot grow the table without bound; normal growth stays bounded by the
+  register sweep above. The sweep is not hitch-free: the key snapshot and
+  the over-cap trim each run O(n) in one frame, and the create-path cap
+  check scans the table per new record while at cap — bounded costs that
+  only matter for tables far above the cap.
 - Ordering is timestamp-only. A profileID is compared for *equality* (REQ
   suppression, sweep re-anchor), never for freshness: TRP3 mints IDs
   locally with no shared ordering, and a stale copy carrying an unfamiliar
@@ -611,6 +667,10 @@ a private side-channel. It is generation 6 onwards: older dialects have
 no About verbs, so `parseCtl` rejects them and the envelopes drop
 silently. This is the proof that the dialect transports arbitrary
 service traffic, not just profiles.
+
+Like profile pulls, an About request only starts while the player is in
+character — the button greys out and its tooltip explains the gate while
+out of character. The same `/frp iccheck` toggle lifts it.
 
 ```
 requester                              holder
@@ -653,10 +713,24 @@ envelope stamp picks the dialect deterministically, no probing. The
 server bounds the payload before offering (`ABOUT_MAX_RAW` serialized,
 `ABOUT_MAX_ENCODED` on the wire); the `AO` advertisement lets the
 requester reject oversized Abouts before granting, and the same number
-drives the loading deadline (`queueDepth + expected chunks / SEND_RATE +
-ABOUT_STALL`). `ABOUT_TIMEOUT` bounds the whole exchange,
+drives the loading deadline (local queue depth at the active sustained rate,
+plus expected chunks at the conservative peer rate, plus `ABOUT_STALL`).
+`ABOUT_TIMEOUT` bounds the whole exchange,
 `ABOUT_COOLDOWN` rate-limits button presses, and `ABOUT_SOURCE_*` tracks
 which peer served the profile so the About pull can prefer them.
+
+Injection guards: the served `about` must validate structurally, the
+register's state must not have changed since the request opened
+(`expectedState` — a mid-pull native fill rejects the serve outright),
+and a serve whose `about.v` is both lower than the held version and
+content-free is refused as stale — the only provably-stale shape, since
+a reset profile's version can legitimately restart below our cached one
+and we keep no wall-clock records to disambiguate. TRP3's
+`shouldUpdateInformation` updates on any version *difference* — correct
+for its first-party exchange where the subject's version is
+authoritative either direction, wrong for third-party serves whose copy
+can lag. A refused serve closes quietly as `cached`: the held data is
+already the wanted end-state.
 
 **Freshness cache.** A successful pull caches `(unitID, profileID)`
 metadata — it is a freshness gate, not a payload store. Repeat requests

@@ -57,6 +57,8 @@ function Broadcast:init()
 	--   recentReqs[guid] = last request time (per-subject cooldown)
 	--   reqMissed[guid] = last failed-pull time (tooltip "no response")
 	--   reqQueued[guid] + reqQueueOrder: deduped FIFO of waiting subjects
+	--   recentParticipants[guid] = { set = <senderKey set>, at = <ts> }:
+	--     authorized data sources kept for the post-exchange cooldown
 	--   contactDecks: 3-tier draw/spent piles for unicast picks (BNet,
 	--     guild, community). Entries { medium, target, key }. Pops move a
 	--     served contact to spent and once every tier's draw is drained
@@ -77,6 +79,7 @@ function Broadcast:init()
 	--   chanReqSenderAt[senderName] = last inbound channel REQ time
 	self.requests = {}
 	self.recentReqs = {}
+	self.recentParticipants = {}
 	self.reqMissed = {}
 	self.pendingServes = {}
 	self.freshenPending = {}
@@ -393,8 +396,9 @@ end
 
 --- One-time broadcast of our addon version on every channel we sit on, plus
 --- the pinned stray channel of an amputated generation. VER is frozen
---- vocabulary, so one chunk build covers all of them. Retried while channel
---- joins pend; gives up after C.VER_BROADCAST_ATTEMPTS.
+--- vocabulary, so one chunk build covers every channel and, while configured,
+--- the legacy prefix too. Retried while channel joins pend; gives up after
+--- C.VER_BROADCAST_ATTEMPTS.
 function Broadcast:broadcastVersion()
 	if Util.isPaused() then
 		self.versionPending = true
@@ -441,6 +445,9 @@ function Broadcast:broadcastVersion()
 	end
 	local chunks = self:buildCtl("VER", { version = version })
 	if comms:sendChunksAddon(chunks, "CHANNEL", idx) then
+		if C.LEGACY_MSG_PREFIX then
+			comms:sendChunksAddon(chunks, "CHANNEL", idx, { prefix = C.LEGACY_MSG_PREFIX })
+		end
 		if ns.statsLeg then
 			ns.statsLeg("ver", 1)
 		end
@@ -449,11 +456,18 @@ function Broadcast:broadcastVersion()
 		end
 	end
 	for _, name in pairs(C.LEGACY_CHANNELS) do
-		comms:sendChunksChannel(chunks, name)
+		if comms:sendChunksChannel(chunks, name) and C.LEGACY_MSG_PREFIX then
+			comms:sendChunksChannel(chunks, name, { prefix = C.LEGACY_MSG_PREFIX })
+		end
 	end
 	if strayChan then
-		if comms:sendChunksChannel(chunks, strayChan) and ns.debugPeer then
-			ns.debugPeer("ver " .. version .. " -> " .. strayChan)
+		if comms:sendChunksChannel(chunks, strayChan) then
+			if C.LEGACY_MSG_PREFIX then
+				comms:sendChunksChannel(chunks, strayChan, { prefix = C.LEGACY_MSG_PREFIX })
+			end
+			if ns.debugPeer then
+				ns.debugPeer("ver " .. version .. " -> " .. strayChan)
+			end
 		end
 		-- Keep membership until the paced queue has flushed the chunk.
 		C_Timer.After(C.VER_PREV_CHANNEL_HOLD, function()
@@ -517,6 +531,7 @@ local function dropReq(bcast, guid, req, now, why)
 	bcast.requests[guid] = nil
 	bcast.recentReqs[guid] = now
 	bcast.reqMissed[guid] = now
+	bcast.recentParticipants[guid] = { set = req.participants, at = now }
 	bcast:publishHeld(guid, req.unitID)
 	if ns.debugPeer then
 		ns.debugPeer("req " .. (req.unitID or Util.nameForGuid(guid))
@@ -586,12 +601,19 @@ function Broadcast:tick()
 			local stalled = (now - activity) > C.REQ_DATA_STALL
 			-- Deadline comes from the serve's first-chunk total: drain
 			-- estimate + jitter + queue backlog + stall grace.
-			local _, streamTotal = srcKey and comms.assembler:progress(srcKey)
+			local _, streamTotal
+			if srcKey then
+				-- `srcKey and progress(srcKey)` would truncate multi-return
+				-- inside the `and` expression; keep the call bare.
+				_, streamTotal = comms.assembler:progress(srcKey)
+			end
 			local deadline = req.at + C.REQ_DATA_TIMEOUT
 			if streamTotal then
 				req.jitter = req.jitter or (1 + math.random() * C.REQ_DATA_JITTER_PCT)
-				deadline = req.at + (streamTotal / C.SEND_RATE) * req.jitter
-					+ comms:queueDepth() / C.SEND_RATE + C.REQ_DATA_STALL
+				local peerRate = comms:peerSustainedSendRate()
+				local queueRate = comms:sustainedSendRate()
+				deadline = req.at + (streamTotal / peerRate) * req.jitter
+					+ comms:queueDepth() / queueRate + C.REQ_DATA_STALL
 			end
 			if stalled or now > deadline then
 				-- The serve stalled or died; drop the sender's partial
@@ -613,7 +635,7 @@ function Broadcast:tick()
 			end
 		end
 	end
-	if pump and not restricted then
+	if (pump or next(self.reqQueued)) and not restricted then
 		self:pumpRequests()
 	end
 
@@ -722,6 +744,11 @@ function Broadcast:tick()
 			self.reqMissed[guid] = nil
 		end
 	end
+	for guid, rec in pairs(self.recentParticipants) do
+		if (now - rec.at) > C.REQ_COOLDOWN then
+			self.recentParticipants[guid] = nil
+		end
+	end
 	for guid, rec in pairs(self.fetchCache) do
 		if (now - rec.at) > C.REQ_FETCH_TTL then
 			self.fetchCache[guid] = nil
@@ -730,12 +757,25 @@ function Broadcast:tick()
 
 end
 
+--- Whether pulls may run at all: the player must be IC unless the gate is
+--- disabled (`/frp iccheck`). An absent adapter or an unreadable state
+--- blocks.
+local function playerIC()
+	if ns.db and ns.db.icCheck == false then
+		return true
+	end
+	local adapter = ns.getAdapter(C.SOURCE.TRP3)
+	return adapter and adapter:isPlayerIC() == true
+end
+
 --- Pull status for one subject, for the tooltip indicator: "asking" while
 --- queued or any pre-grant state is in flight, "receiving" plus chunk
 --- progress once a serve is granted, "miss" plus seconds until the subject
 --- may be requested again inside the cooldown window after a failed pull.
---- nil means nothing worth showing.
-function Broadcast:reqStatus(guid)
+--- "ooc" while the player is out of character and FRP would run the pull;
+--- subjects with a native pull path never nag. nil means nothing worth
+--- showing.
+function Broadcast:reqStatus(guid, unitID)
 	local req = self.requests[guid]
 	if req then
 		if req.state == "awaiting-data" then
@@ -751,12 +791,23 @@ function Broadcast:reqStatus(guid)
 		return "asking"
 	end
 	if self.reqQueued[guid] then
-		return "asking"
+		if playerIC() then
+			return "asking"
+		end
+		if not self:nativePullPath(guid, unitID) then
+			return "ooc"
+		end
+		return nil
 	end
 	local missedAt = self.reqMissed[guid]
 	if missedAt then
 		return "miss", math.max(0, math.ceil(
 			C.REQ_COOLDOWN - (GetTime() - missedAt)))
+	end
+	if not playerIC() and not self:profileFresh(guid)
+		and not self:nativePullPath(guid, unitID)
+	then
+		return "ooc"
 	end
 	return nil
 end
@@ -766,10 +817,11 @@ function Broadcast:profileFresh(guid)
 	return ns.cache:fresh(guid) or self:heldSuppressed(guid)
 end
 
---- Queue a request for `guid`'s profile. No-op when the subject's data is
---- fresh, the subject is pending or queued, or it is on cooldown.
+--- Queue a request for `guid`'s profile. No-op while OOC (unless
+--- `/frp iccheck` is off), or when the subject's data is fresh, the
+--- subject is pending or queued, or it is on cooldown.
 function Broadcast:requestProfile(guid, unitID)
-	if not guid or Util.commsRestricted() then
+	if not guid or Util.commsRestricted() or not playerIC() then
 		return
 	end
 	if self:profileFresh(guid)
@@ -822,11 +874,11 @@ function Broadcast:fanoutsInFlight()
 	return w
 end
 
---- Issue the next queued subject when no request is in flight.
---- Entries are re-validated on release.
+--- Issue the next queued subject when no request is in flight and the
+--- player is IC. Entries are re-validated on release.
 function Broadcast:pumpRequests()
-	if Util.commsRestricted() or next(self.requests) then
-		return -- restricted, or serial: one request in flight
+	if Util.commsRestricted() or next(self.requests) or not playerIC() then
+		return -- restricted, serial, or player OOC
 	end
 	local o = self.reqQueueOrder
 	local now = GetTime()
@@ -877,9 +929,10 @@ end
 
 --- Whether a queued contact could still be served right now. Entries go
 --- stale as confirmations decay, members go offline, or rosters shift.
-function Broadcast:deckLive(entry, now)
+function Broadcast:deckLive(entry, now, sameFactionOnly)
 	if entry.medium == "BNET" then
-		return ns.comms:isBNetConfirmed(entry.target, now)
+		return not sameFactionOnly
+			and ns.comms:isBNetConfirmed(entry.target, now)
 	end
 	local p = self.relays[entry.key]
 	return p ~= nil and p.conf ~= 0 and ns.comms:canWhisper(entry.target)
@@ -887,6 +940,7 @@ function Broadcast:deckLive(entry, now)
 		and Util.isClubMemberOnline(p.name)
 		and (Util.isGuildClubMember(p.name)
 			or Util.isCommunityClubMember(p.name))
+		and (not sameFactionOnly or Util.isSameFactionClubMember(p.name))
 end
 
 --- Fold newly-eligible contacts into the tier decks: confirmed BNet peers
@@ -915,13 +969,13 @@ end
 --- Pop the next live contact across the tier decks into spent. Tier
 --- order is cycle ordering, not exhaustion: once every tier's draw pile
 --- is drained all spent piles reshuffle back for the next cycle.
-function Broadcast:contactNext(now, excludedKey)
+function Broadcast:contactNext(now, excludedKey, sameFactionOnly)
 	for _ = 1, 2 do
 		for tier = 1, 3 do
 			local deck = self.contactDecks[tier]
 			while #deck.draw > 0 do
 				local entry = table.remove(deck.draw, 1)
-				if self:deckLive(entry, now) then
+				if self:deckLive(entry, now, sameFactionOnly) then
 					deck.spent[#deck.spent + 1] = entry
 					if entry.key ~= excludedKey then
 						return entry
@@ -950,12 +1004,12 @@ end
 --- Pick the contact for a unicast REQ. A BNet-reachable subject wins
 --- outright. Otherwise the tier decks hand out BNet peers, then guild
 --- relays, then community relays.
-function Broadcast:reqContact(guid, now, excluded)
+function Broadcast:reqContact(guid, now, excluded, sameFactionOnly)
 	local comms = ns.comms
 -- //edit: "about" fallback skip the contact we already tried including deck entry
 	local excludedKey = excluded and (excluded.medium == "BNET" and "bn:" .. excluded.target
 		or Util.normalizeUnitName(excluded.target))
-	if guid then
+	if guid and not sameFactionOnly then
 		local info = C_BattleNet.GetGameAccountInfoByGUID(guid)
 		local id = info and info.gameAccountID
 		if id and "bn:" .. id ~= excludedKey and comms:isBNetConfirmed(id, now) then
@@ -963,11 +1017,31 @@ function Broadcast:reqContact(guid, now, excluded)
 		end
 	end
 	self:deckRefresh(now)
-	local entry = self:contactNext(now, excludedKey)
+	local entry = self:contactNext(now, excludedKey, sameFactionOnly)
 	if entry then
 		return { medium = entry.medium, target = entry.target }
 	end
 	return nil
+end
+
+--- Record `target` as an authorized data source in `set`: REQ'd contacts,
+--- ACK offerers, mesh-sample recipients, and grant winners all land here.
+--- BNet identities also record the character name where the account info
+--- resolves, so a serve crossing to the whisper leg still matches.
+local function noteParticipant(set, medium, target)
+	if not target then
+		return
+	end
+	set[ns.comms:senderKeyFor(medium, target)] = true
+	if medium == "BNET" then
+		local ok, info = pcall(C_BattleNet.GetGameAccountInfoByID, target)
+		local char = ok and Util.fieldsUsable(info, "characterName", "realmName")
+			and info.characterName
+		local realm = char and char ~= "" and info.realmName
+		if realm and realm ~= "" then
+			set[char .. "-" .. (realm:gsub("%s", ""))] = true
+		end
+	end
 end
 
 --- Issue one request as a unicast REQ to the next contact.
@@ -986,6 +1060,7 @@ function Broadcast:issueRequest(guid, unitID, now)
 		-- Nobody reachable: stranger subjects still get the channel leg.
 		local req = {
 			state = "chan-wait", at = now, waitAt = now, unitID = unitID,
+			participants = {},
 		}
 		self.requests[guid] = req
 		if not self:tryChannelFallback(guid, req, now) then
@@ -999,10 +1074,13 @@ function Broadcast:issueRequest(guid, unitID, now)
 	local req = {
 		state = "contact", at = now, unitID = unitID,
 		medium = contact.medium, target = contact.target,
-		sendDeadline = now + C.REQ_CONTACT_TIMEOUT + comms:queueDepth() / C.SEND_RATE,
+		sendDeadline = now + C.REQ_CONTACT_TIMEOUT
+			+ comms:queueDepth() / comms:sustainedSendRate(),
+		participants = {},
 	}
 
 	self.requests[guid] = req
+	noteParticipant(req.participants, contact.medium, contact.target)
 -- //edit: queue time is not silence from the contact so start waiting after this request leaves our queue
 	for i = queueStart + 1, comms.queue.tail 
 	do
@@ -1014,7 +1092,9 @@ function Broadcast:issueRequest(guid, unitID, now)
 
 	if ns.debugEnabled("targets") then
 		for _, name in pairs(self.forcedTargets) do
-			comms:sendChunksAddon(chunks, "WHISPER", name)
+			if comms:sendChunksAddon(chunks, "WHISPER", name) then
+				noteParticipant(req.participants, "WHISPER", name)
+			end
 		end
 	end
 	if ns.statsLeg then
@@ -1029,25 +1109,33 @@ function Broadcast:issueRequest(guid, unitID, now)
 	end
 end
 
---- Whether `guid` may be asked over the same-faction channel. Stranger
---- subjects only: a shared club, group membership, or BNet friendship
---- already provides a direct or native pull path, so broadcasting would
---- duplicate work the rest of the system already does.
-function Broadcast:channelEligible(guid, unitID)
-	if not unitID then
-		return false -- cannot prove non-membership without a name
+--- Whether the subject already has a pull path outside FRP's request
+--- pipeline: a shared club, a BNet friendship, or group membership all
+--- carry the profile natively, so pulling (or nagging about it) is
+--- redundant.
+function Broadcast:nativePullPath(guid, unitID)
+	if unitID
+		and (Util.isGuildClubMember(unitID)
+			or Util.isCommunityClubMember(unitID))
+	then
+		return true
 	end
-	if Util.isGuildClubMember(unitID) or Util.isCommunityClubMember(unitID) then
+	if not guid then
 		return false
 	end
 	local info = C_BattleNet.GetGameAccountInfoByGUID(guid)
 	if info and info.gameAccountID then
-		return false -- BNet friend: the unicast leg covers them
+		return true -- BNet friend: the unicast leg covers them
 	end
-	if Util.isGroupGuid(guid) then
-		return false -- group members exchange natively
-	end
-	return true
+	return Util.isGroupGuid(guid)
+end
+
+--- Whether `guid` may be asked over the same-faction channel. Stranger
+--- subjects only: a native pull path already covers them, so broadcasting
+--- would duplicate work the rest of the system already does.
+function Broadcast:channelEligible(guid, unitID)
+	-- Cannot prove non-membership without a name.
+	return unitID ~= nil and not self:nativePullPath(guid, unitID)
 end
 
 --- Local request suppression while the register still holds a copy we
@@ -1139,6 +1227,7 @@ function Broadcast:sendSampledReq(guid, req)
 	for _, name in ipairs(targets) do
 		if comms:sendChunksAddon(chunks, "WHISPER", name) then
 			legs = legs + 1
+			noteParticipant(req.participants, "WHISPER", name)
 			self.fanoutInFlight[#self.fanoutInFlight + 1] = comms.queue.tail
 		end
 	end
@@ -1320,11 +1409,26 @@ function Broadcast:serveData(serve)
 	end
 	local adapter = ns.getAvailableAdapter()
 	local profile = adapter and adapter:extract(serve.unitID)
-	local encoded = profile and ns.Dialect.encodeProfile(profile.data,
-		ns.Dialect.sendGen(serve.peerGen))
+	-- Bare call: an `and` expression truncates encodeProfile's rawSize.
+	local encoded, rawSize
+	if profile then
+		encoded, rawSize = ns.Dialect.encodeProfile(profile.data,
+			ns.Dialect.sendGen(serve.peerGen))
+	end
 	if not encoded then
 		if ns.statsError then
 			ns.statsError("encode_fail")
+		end
+		return
+	end
+	-- Receivers reject oversized raw payloads, so never queue one.
+	if rawSize and rawSize > C.PROFILE_MAX_RAW then
+		if ns.statsError then
+			ns.statsError("serve_too_large")
+		end
+		if ns.debugPeer then
+			ns.debugPeer("serve " .. (serve.unitID or Util.nameForGuid(serve.subject))
+				.. " refused (raw " .. rawSize .. " bytes)")
 		end
 		return
 	end
@@ -1432,6 +1536,16 @@ function Broadcast:verifyDataLeg(msg, context)
 	local req = self.requests[guid]
 	if not req and not self.recentReqs[guid] then
 		return rejectDataLeg("unsolicited_data", guid)
+	end
+	-- Only peers this pull actually engaged may answer for it: the REQ'd
+	-- contact, sampled mesh members, ACK offerers, and the grant winner.
+	local parts = req and req.participants
+	if not parts then
+		local rec = self.recentParticipants[guid]
+		parts = rec and rec.set
+	end
+	if not (parts and context.senderKey and parts[context.senderKey]) then
+		return rejectDataLeg("nonparticipant_data", guid)
 	end
 	if not ns.getAdapter(msg.addon) then
 		return rejectDataLeg("unknown_addon", guid)
@@ -1937,6 +2051,10 @@ function Broadcast:onControl(ctl, msg, context)
 		-- directory last-seen stamp. A claim at or under our persisted
 		-- floor cannot carry anything newer — silence is rejection.
 		local req = self.requests[guid]
+		if req then
+			noteParticipant(req.participants, context.medium,
+				context.gameAccountID or context.senderName)
+		end
 		local offerAt = ctl.args.seenAt or 0
 		if req and (offerAt + C.FRESHNESS_SKEW)
 			< ns.cache:freshnessFloor(guid, req.unitID)
@@ -2162,6 +2280,8 @@ function Broadcast:onMessage(raw, context)
 	local req = self.requests[msg.subject]
 	if req then
 		local src = context.gameAccountID or context.senderName
+		self.recentParticipants[msg.subject] = { set = req.participants,
+			at = GetTime() }
 		self.requests[msg.subject] = nil
 		self.recentReqs[msg.subject] = GetTime()
 		self.reqMissed[msg.subject] = nil
@@ -2183,12 +2303,24 @@ function Broadcast:onMessage(raw, context)
 	-- peek first: duplicates and stale copies skip the expensive decode.
 	local result = ns.cache:peek(candidate)
 	if not result then
-		local profileData = ns.Dialect.decodeProfile(msg.data, msg.protoVer)
+		local profileData = ns.Dialect.decodeProfile(msg.data, msg.protoVer, C.PROFILE_MAX_RAW)
 		if not profileData then
 			if ns.statsError then
 				ns.statsError("undecodable")
 			end
 			return -- corrupt or undecodable
+		end
+		-- verifyDataLeg already resolved msg.addon to a loaded adapter.
+		local valid, invalidReason = ns.getAdapter(msg.addon):validateData(profileData)
+		if not valid then
+			if ns.statsError then
+				ns.statsError("invalid_payload")
+			end
+			if ns.debugPeer then
+				ns.debugPeer("data " .. Util.nameForGuid(msg.subject)
+					.. " rejected (" .. tostring(invalidReason or "invalid") .. ")")
+			end
+			return -- malformed shape: never cached, never injected
 		end
 		candidate.data = profileData
 		result = ns.cache:tryStore(candidate)
@@ -2553,7 +2685,38 @@ function About:requestStatus(unitID, profileID)
 		return "busy"
 	end
 
+	if not playerIC() then
+		return "ooc"
+	end
+
 	return "idle"
+end
+
+--- Tooltip-plate status for the subject's in-flight About pull, mirroring
+--- Broadcast:reqStatus: "receiving" plus chunk progress while AD legs land,
+--- "searching" in every pre-data phase; nil when the subject has no pull.
+function About:reqStatus(guid, unitID)
+	local request = self.request
+	-- Match on guid or on the request's target unitID: profile pages resolve
+	-- a unitID without needing the subject observable (directory-browsed
+	-- subjects may have no resolvable guid at all).
+	if not request or (request.guid ~= guid
+		and Util.normalizeUnitName(request.unitID)
+			~= Util.normalizeUnitName(unitID))
+	then
+		return
+	end
+
+	if request.phase == "loading" then
+		local route = request.route
+		local got, total
+		if route and route.medium and route.target then
+			got, total = ns.comms.assembler:progress(
+				ns.comms:senderKeyFor(route.medium, route.target))
+		end
+		return "receiving", got, total
+	end
+	return "searching"
 end
 
 local function contactKey(route)
@@ -2564,33 +2727,39 @@ end
 function About:pickContact(request)
 	local now = GetTime()
 	local tried = request.tried
-	local source = self.sources[request.key]
-	if source and now - source.at < C.ABOUT_SOURCE_TTL and self:routeLive(source.route)
-		and not (tried and tried[contactKey(source.route)])
-	then
-		return source.route
-	end
-	local route = ns.broadcast:reqContact(request.guid, now, request.failedRoute)
-	if route and route.medium == "BNET" then
-		-- reqContact's BNet leg only ever returns the subject themselves.
-		if self:routeLive(route) and not (tried and tried[contactKey(route)]) then
-			return route
+	-- ns.debugSameFactionMesh limits the pull to same-faction club relays:
+	-- no remembered source, no subject-self BNet or owner routes.
+	local sameMesh = ns.debugSameFactionMesh == true
+	local route
+	if not sameMesh then
+		local source = self.sources[request.key]
+		if source and now - source.at < C.ABOUT_SOURCE_TTL and self:routeLive(source.route)
+			and not (tried and tried[contactKey(source.route)])
+		then
+			return source.route
 		end
-		route = nil
-	end
+		route = ns.broadcast:reqContact(request.guid, now, request.failedRoute)
+		if route and route.medium == "BNET" then
+			-- reqContact's BNet leg only ever returns the subject themselves.
+			if self:routeLive(route) and not (tried and tried[contactKey(route)]) then
+				return route
+			end
+			route = nil
+		end
 
-	-- Owner path: the subject may itself be a confirmed club relay. conf is
-	-- the live-FRP marker, proto gates peers whose dialect lacks the verbs.
-	local ownerKey = Util.normalizeUnitName(request.unitID)
-	local p = ownerKey and ns.broadcast.relays[ownerKey]
-	if p and p.conf ~= 0 and (now - p.conf) < C.RELAY_CONFIRM_TTL
-		and (p.proto or 0) >= C.PROTO_MAJOR
-		and ns.comms:canWhisper(p.name)
-		and Util.isClubMemberOnline(p.name)
-		and (Util.isGuildClubMember(p.name) or Util.isCommunityClubMember(p.name))
-		and not (tried and tried[ownerKey])
-	then
-		return { medium = "WHISPER", target = p.name }
+		-- Owner path: the subject may itself be a confirmed club relay. conf is
+		-- the live-FRP marker, proto gates peers whose dialect lacks the verbs.
+		local ownerKey = Util.normalizeUnitName(request.unitID)
+		local p = ownerKey and ns.broadcast.relays[ownerKey]
+		if p and p.conf ~= 0 and (now - p.conf) < C.RELAY_CONFIRM_TTL
+			and (p.proto or 0) >= C.PROTO_MAJOR
+			and ns.comms:canWhisper(p.name)
+			and Util.isClubMemberOnline(p.name)
+			and (Util.isGuildClubMember(p.name) or Util.isCommunityClubMember(p.name))
+			and not (tried and tried[ownerKey])
+		then
+			return { medium = "WHISPER", target = p.name }
+		end
 	end
 
 	-- Sample the deck until an untried contact comes up. A re-yielded key
@@ -2599,7 +2768,7 @@ function About:pickContact(request)
 	local skipped = {}
 	for _ = 1, 24 do
 		if not route then
-			route = ns.broadcast:reqContact(request.guid, now, excluded)
+			route = ns.broadcast:reqContact(request.guid, now, excluded, sameMesh)
 		end
 		if not route then
 			break
@@ -2709,9 +2878,9 @@ end
 
 function About:requestAbout(unitID, profileID)
 	local restricted = Util.commsRestricted()
-	if restricted or self.request or not field(unitID, 128) or not field(profileID, 96) then
+	if restricted or self.request or not playerIC() or not field(unitID, 128) or not field(profileID, 96) then
 		if ns.debugAbout then
-			ns.debugAbout("request blocked", nil, restricted and "paused" or (self.request and "busy" or "invalid profile"))
+			ns.debugAbout("request blocked", nil, restricted and "paused" or (self.request and "busy" or (not playerIC() and "ooc" or "invalid profile")))
 		end
 
 		return false
@@ -2902,7 +3071,6 @@ function About:offer(id, unitID, profileID, route, discovery)
 		self.lastDenyAt = GetTime()
 		self:queue("AN", fields, route, owner)
 	end
-
 	if self.serve then
 		if discovery then
 			return
@@ -3093,11 +3261,12 @@ function About:onMessage(ctl, msg, context)
 
 		request.route, request.encodedLen = route, encodedLen
 		request.phase = "loading"
-		-- Bound the whole drain: queue wait + expected chunks at SEND_RATE
-		-- plus a stall grace, the same shape the profile exchange uses.
+		-- Bound the whole drain: local queue wait at the active rate,
+		-- remote chunks at the conservative peer rate, plus a stall grace.
 		local expectedChunks = math.ceil((encodedLen + C.ABOUT_ENVELOPE_OVERHEAD) / C.CHUNK_SIZE)
 		request.loadUntil = GetTime()
-			+ (ns.comms:queueDepth() + expectedChunks) / C.SEND_RATE
+			+ ns.comms:queueDepth() / ns.comms:sustainedSendRate()
+			+ expectedChunks / ns.comms:peerSustainedSendRate()
 			+ C.ABOUT_STALL
 
 		if ns.debugAbout then
@@ -3129,12 +3298,27 @@ function About:onMessage(ctl, msg, context)
 		end
 
 		local data = ns.Dialect.decodeProfile(encoded, msg.protoVer, C.ABOUT_MAX_RAW)
-		if type(data) ~= "table" or data.profileID ~= request.profileID
-			or type(data.about) ~= "table"
-			or not adapter or not adapter:injectAbout(request.unitID, request.profileID, data.about, request.aboutState)
+		local injected, reason
+		if type(data) == "table" and data.profileID == request.profileID
+			and type(data.about) == "table" and adapter
 		then
+			injected, reason = adapter:injectAbout(request.unitID,
+				request.profileID, data.about, request.aboutState)
+		else
+			reason = "decode failed"
+		end
+		if reason == "stale-serve" then
+			-- The relay's copy was older than ours: the wanted end-state
+			-- already holds, so close quietly instead of reporting invalid.
 			if ns.debugAbout then
-				ns.debugAbout("data rejected", id, "decode or inject failed")
+				ns.debugAbout("data skipped", id, "held copy is newer")
+			end
+			self:finish(nil)
+			return
+		end
+		if not injected then
+			if ns.debugAbout then
+				ns.debugAbout("data rejected", id, reason)
 			end
 			self:finish("invalid")
 			return

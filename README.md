@@ -49,9 +49,16 @@ When a player is "selected" (mouseover or target), two things can happen:
   exchange"). While a held profile *is* fresh the whole trigger is suspended:
   no unitID resolution, no REQ scheduling, no hover countdown. The countdown
   only arms after `MOUSEOVER_REQ_DELAY` of sustained hover, and cancels
-  mid-hover if the profile lands through another exchange. The tooltip shows
-  the request state: "Requesting profile in Ns", "Please wait... N%" while a
-  serve is in flight, or "No response. Try again in Ns" after a failed pull.
+  mid-hover if the profile lands through another exchange. Pulls only run
+  while the player is in character: requested while out of character, they
+  are skipped rather than queued (`/frp iccheck` disables the gate).
+  The tooltip shows the request
+  state: "Requesting profile in Ns", "Please wait... N%" while a serve is
+  in flight, "No response. Try again in Ns" after a failed pull, or "Go
+  IC to request the profile." while out of character. Subjects with a
+  native pull path — shared-club members, BNet friends, groupmates — are
+  filtered at selection instead: no countdown arms, no REQ fires, and the
+  Go-IC hint stays silent, since the RP AddOn pulls them itself.
 
 A player is also "selected" indirectly: whenever the RP AddOn itself receives
 profile data over its own comm channels — like TRP3's exchange protocol, or MSP
@@ -77,9 +84,10 @@ We can also use the same GUID to look up a profile, allowing the AddOn to displa
 Profile data never floods. It travels exactly once — server to requester —
 after a granted request, using single-chunk FRP1 control messages
 (`subject = "_frp"`, `data = "FRP1 <verb> <arg>"`; see `doc/protocol.md`).
-Requests are **serial**: one subject at a time, each tried against exactly
-one contact picked from per-tier shuffled decks — confirmed Battle.net
-peers first, then guild relays, then community relays. Every contact
+Requests are **serial** and gated on the player being in character: one
+subject at a time, each tried against exactly one contact picked from
+per-tier shuffled decks — confirmed Battle.net peers first, then guild
+relays, then community relays. Every contact
 serves at most one request per cycle, then the spent pile reshuffles back
 into the deck. The scrambled order also decorrelates picks across clients,
 so the same members do not absorb everyone's first requests.
@@ -108,11 +116,15 @@ so the same members do not absorb everyone's first requests.
    whispered `ACK` offers for `REQ_CHANNEL_WINDOW`, then `OK`s the
    best freshness claim; every other offer just expires.
 
-A pull is also skipped entirely for subjects sharing one of our clubs
-(community or guild): TRP3 already sends its own vernum query on
-mouseover/target, and the shared membership is exactly what makes that
-cross-faction whisper deliverable — a `REQ` would just duplicate the native
-pull (which fills our cache anyway once it lands, via the received listener).
+Common contacts are filtered out at selection, before the hover countdown
+or any REQ: shared-club members, BNet friends, and groupmates all have a
+pull path outside FRP — TRP3 sends its own vernum query on the same
+mouseover/target, deliverable over the shared-club whisper route or an
+automatic BNet reroute for friends (Chomp resolves a friend's game account
+and sends game data instead of a whisper). Guild membership is checked
+directly on the selected unit before the slower club roster is consulted.
+A `REQ` would just duplicate the native pull, which fills our cache anyway
+once it lands via the received listener.
 
 Requests deduplicate per subject (active + queued + a `REQ_COOLDOWN` cooldown) and
 wait in a small bounded FIFO. On the serving side, unicast REQs are
@@ -154,9 +166,9 @@ SENDER-PLAYER-GUID||SUBJECT-PLAYER-GUID||SUBJECT-NAME-REALM||SOURCE-ADDON||ORIGI
   `ORIGIN-TIME` provides the actual ordering. Together they de-duplicate received copies
   and prevent stale and fresh copies from flapping between peers.
 * `PROTO-VERSION` is the wire-protocol generation (`C.PROTO_MAJOR`). Receivers reject
-  any envelope advertising a lower generation *before* touching peer state, and the
-  comm channel carries the generation in its name (`frp5comms`) — older-protocol
-  clients, including modified ones, can neither interop nor confirm themselves.
+  any envelope stamped below the supported dialect floor *before* touching peer
+  state — older-protocol clients, including modified ones, can neither interop
+  nor confirm themselves.
   A sender whose completed message fails this gate (or fails to parse at all) is
   additionally placed on a short blocklist (`REJECTED_SENDER_TTL`), so a hostile or
   legacy peer's chunks stop reaching the reassembler entirely.
@@ -190,11 +202,17 @@ whisper confirms the sender as a relay.
 
 Because there is otherwise no way to learn that your FactionRP is outdated
 except checking Curse, every client announces its addon version once per
-session: shortly after logging in it broadcasts a single version message on
-our hidden comm channel (see "Request pipeline"). The announcement also goes
+session: shortly after logging in it broadcasts a version message on
+our hidden comm channel (see "Request pipeline"). While
+`C.LEGACY_MSG_PREFIX` is set, each launch sends the same `VER` chunk twice:
+once on the current `FRP` addon-message prefix and once on the
+pre-shortening `FactionRP` prefix, so clients from before the prefix change
+still receive the notice even though no other legacy-prefix traffic is
+accepted. Setting the constant to nil retires the legacy copy after the
+transition. The announcement also goes
 to a pinned legacy channel: old-protocol peers are on a
-disjoint channel by design, so we briefly join `frp3comms` (the stranded
-proto-3 fleet — proto-4 was starved on purpose), launch the
+disjoint channel by design, so we briefly join `frp5comms` (the stranded
+proto-5 fleet — older generations get no notice), launch the
 announcement, and leave again. Since that channel is
 faction-scoped, every faction-mate running FactionRP hears the announcement
 the moment someone logs in with a newer build.
@@ -228,7 +246,7 @@ previously pulled the same subject is a holder. A `REQ` therefore goes to:
   *deliverable* cross-faction, and the roster only enumerates those
   targets. If the subject themselves is a confirmed BNet peer they are
   picked first — a self-serve is authoritative.
-* **The hidden same-faction comm channel** — `frp5comms`, an ordinary
+* **The hidden same-faction comm channel** — `frpcomms`, an ordinary
   custom chat channel (like `/1`) joined via `JoinTemporaryChannel` — as
   the last resort when the contact stays silent or none exist. Custom
   channels are faction-scoped, so one chunk reaches *every* same-faction
@@ -248,13 +266,17 @@ stacks behind a saturated queue. Pending subjects wait in a small dedup'd
 FIFO (`REQ_BACKLOG_CAP`) and are re-validated when released — a subject
 whose profile arrived from another exchange while it waited never sends.
 
-All chunk sends go through a paced internal queue — `C.SEND_RATE` chunks per
-second is the single outbound rate dial, released via a token bucket on the
-`SEND_INTERVAL` tick — and each primitive is additionally routed through **Chomp** —
-the ChatThrottleLib wrapper TRP3 already ships — on the `LOW` priority queue,
-falling back to the raw `C_ChatInfo.SendAddonMessage` / `BNSendGameData` calls
-when Chomp is unavailable. This coalesces our outbound traffic into the same
-global throttle queues every addon shares, so FactionRP cannot starve another
+All chunk sends go through a paced internal queue. By default it mirrors the
+client's per-prefix message allowance: `SEND_BUCKET_CAP` messages of burst
+budget refilling at `SEND_BUCKET_REFILL` messages per second, with
+`SEND_BUCKET_RESERVE` held back as timing slack. The usable burst is therefore
+9 chunks and the sustained rate 1 chunk/second. Setting
+`SEND_BUCKET_ENABLED = false` restores the legacy fixed-rate behavior:
+`C.SEND_RATE` chunks per second released on the `SEND_INTERVAL` tick. Each
+primitive is additionally routed through **Chomp** — the ChatThrottleLib
+wrapper TRP3 ships, vendored here along with its dependencies — on the `LOW`
+priority queue. This coalesces our outbound traffic into the same global
+throttle queues every addon shares, so FactionRP cannot starve another
 addon's sends (notably TRP3's unthrottled map-scan `C_SCAN` requests, which are
 sensitive to chat-frame send backoff — see issue #1). The comm channel join is
 also idempotent: it is skipped when we are already in the channel, since every
@@ -376,12 +398,22 @@ Running the base command with no (or an unrecognised) sub-command prints the usa
   `errors`, `queue`, `last [n]`; `reset` zeroes everything.
 * `/factionrp codec` — Verify the wire codec against known-answer vectors
   produced by the previous implementation (raw-deflate format, channel
-  escape byte-identity, pre-change payload decode, round-trip). PASS on all
-  checks is required before shipping codec changes.
+  escape byte-identity, pre-change payload decode, round-trip, payload
+  validation). PASS on all checks is required before shipping codec
+  changes.
+* `/factionrp seentest [records]` — Self-test the db.seen cap end-to-end on
+  synthetic records: create-path eviction (including the real noteSeen
+  create path at cap), sweep trim, and the sweep pass trigger. db.seen is
+  never touched; phases run in separate frames and are timed separately,
+  so a hitch is attributable to the generator vs the cap. Default count is
+  SEEN_CAP+500, clamped at 10x SEEN_CAP.
 * `/factionrp mem` — Show live addon memory after a forced garbage collection
   and counter refresh. `churn [n]` samples the allocation rate over n seconds
   (default 10); `census` counts the suspect internal tables (queues, cache,
   reassembly buffers, roster maps, memos).
+* `/factionrp iccheck [on|off]` — Toggle the in-character requirement for
+  profile and About pulls. On by default: requests made while out of
+  character are skipped. Off lets them run regardless. Persisted.
 
 ### Debug Mode
 
@@ -392,7 +424,7 @@ debugging can be targeted, or everything can be enabled at once with
 The categories:
 
 * `receive` — a message is received, including sender GUID
-* `cache` — a profile is stored or refreshed in the cache
+* `cache` — a profile is stored or refreshed in the cache, and seen-cap evictions
 * `queue` — a received RP-AddOn profile is queued for re-publication, or skipped
 * `fanout` — the REQ contact pick (medium + target; see also
   `/frp relays`)
@@ -446,11 +478,10 @@ internal table that could plausibly grow.
 
 These points are to be kept in consideration, but will not be part of the current release:
 
-* Ability to load/store additional data such as TRP3 about pages
-
 Already done since this list was written: per-message sender tracking (the
-`stats last` ring records medium + peer) and on-demand profile fetching (the
-pull exchange does exactly this).
+`stats last` ring records medium + peer), on-demand profile fetching (the
+pull exchange does exactly this), and additional-data services (the About
+exchange carries TRP3 about pages over the same envelope pipeline).
 
 ### AddOn documentation
 
