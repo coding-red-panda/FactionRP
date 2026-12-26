@@ -39,7 +39,7 @@ worktree edits are always fine. When a task seems to imply a write,
 confirm rather than assume — even if it feels like implied consent. See
 `.devin/rules/github-ops.md`.
 
-## Project rules (if this dir exists: `.devin/rules/`)
+## Project rules (if this dir exists: `.devin/rules/` and you are `Devin` (or Windsurf))
 
 - `github-ops.md` — remote write-op gate (above).
 - `comments.md` — comment style: `---` on every line for doc comments
@@ -53,7 +53,7 @@ confirm rather than assume — even if it feels like implied consent. See
   write or push to any repo autonomously. Always confirm, even if your interpretation
   is implied consent.
 
-## Project rules (generally, if you are not devin)
+## Project rules (generally, if you are not Devin and you don't have your own config dir)
 - ALWAYS check the `/rules/` directory.
 - Always check rules at the start of a session, as well as after compression.
 - Unless there is a rule that states otherwise, under no circumstances are you to
