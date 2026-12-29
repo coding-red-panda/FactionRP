@@ -53,6 +53,7 @@ end
 --- Evict the lowest-claim record when db.seen exceeds SEEN_CAP.
 --- Called on the create path only.
 local function capSeen(db)
+	if not db then return end -- if nil, do nothing
 	local count, oldest, oldestAt = 0, nil, math.huge
 	for guid, rec in pairs(db.seen) do
 		count = count + 1
@@ -73,6 +74,9 @@ end
 --- One O(n) pass and sort; runs only when a sweep pass counts it over cap.
 --- @return number Records dropped (0 when at or under the cap).
 local function evictToCap(seen)
+	if seen == nil then
+		return 0
+	end
 	local guids, ats = {}, {}
 	local n = 0
 	for guid, rec in pairs(seen) do
