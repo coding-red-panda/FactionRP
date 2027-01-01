@@ -228,7 +228,7 @@ function UI:build()
 
 	local f = CreateFrame("Frame", "FactionRPDebugFrame", UIParent,
 		"BackdropTemplate")
-	f:SetSize(920, 560)
+	f:SetSize(920, 690)
 	f:SetPoint("CENTER")
 	f:SetMovable(true)
 	f:EnableMouse(true)
@@ -299,9 +299,20 @@ function UI:build()
 
 	-- selfx section.
 	makeLabel(f, "selfx loopback", 300, -230, 300, "GameFontNormal")
+	-- The gen selector cycles the supported dialects (one today).
+	local gens = {}
+	for gen in pairs(ns.Dialect.DIALECTS) do
+		gens[#gens + 1] = gen
+	end
+	table.sort(gens)
 	self.genBtn = makeButton(f, "gen " .. self.genSel, 300, -246, 60,
 		function()
-			self.genSel = (self.genSel == 6) and 5 or 6
+			for i, gen in ipairs(gens) do
+				if gen == self.genSel then
+					self.genSel = gens[i % #gens + 1]
+					break
+				end
+			end
 			self.genBtn:SetText("gen " .. self.genSel)
 		end)
 	self.lockable[#self.lockable + 1] = self.genBtn
@@ -338,6 +349,7 @@ function UI:build()
 
 	-- Log sink under the category column: ns.Print lands here while open.
 	self.logView = makeViewer(f, "log", 12, -310, 270, 226)
+	self.pacingView = makeViewer(f, "send pacing", 12, -560, 888, 100)
 
 	f:SetScript("OnShow", function()
 		self:refresh()
@@ -381,6 +393,12 @@ function UI:refresh()
 		self.relayText:SetText(table.concat(relayLines(b), "\n"))
 	end
 	self.statsText:SetText(statsLine())
+	local pacingText = ns.sendPacing:statusLine() .. "\n"
+		.. ns.sendPacing:slowLogText(C.CTL_SLOWLOG_CAP)
+	if pacingText ~= self._pacingShown then
+		self._pacingShown = pacingText
+		self.pacingView:SetText(pacingText)
+	end
 
 	local run = ns.selfxRun
 	if not run then

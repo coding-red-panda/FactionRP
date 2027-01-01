@@ -428,7 +428,7 @@ local function printSummary()
 	ns.Print(("  peers %d senders / %d subjects | incomplete %d | dup chunks %d | queue hw %d"):format(
 		s.senderN, s.subjectN, s.incomplete, s.dupChunks, s.queue.highWater
 	))
-	ns.Print("  sections: mediums sizes timing cache errors queue last [n] | 'reset' zeroes")
+	ns.Print("  sections: mediums sizes timing cache errors queue last [n] slow [n] | 'reset' zeroes")
 end
 
 function SECTIONS.mediums()
@@ -490,6 +490,16 @@ function SECTIONS.queue()
 		ns.comms and ns.comms:queueDepth() or 0, s.queue.highWater,
 		s.queue.dwellN > 0 and fmtMs(s.queue.dwellSum / s.queue.dwellN * 1000) or "n/a",
 		fmtMs(s.queue.dwellMax * 1000)))
+	if ns.comms then
+		if C.SEND_BUCKET_ENABLED then
+			local refill, cap = ns.sendPacing:currentPolicy()
+			ns.Print(("send budget: %.1f/%d messages | sustained %.2f/s"):format(
+				ns.comms:wireBudget(), math.max(0, cap - C.SEND_BUCKET_RESERVE), refill))
+		else
+			ns.Print(("send budget: off | legacy rate %g/s"):format(C.SEND_RATE))
+		end
+		ns.Print(ns.sendPacing:statusLine())
+	end
 	for name, depth in pairs(s.queues) do
 		ns.Print(("  %s queue high-water: %d"):format(name, depth))
 	end
@@ -518,17 +528,41 @@ local function printLast(n)
 	end
 end
 
+local function printSlow(n)
+	local r = ns.sendPacing.slow
+	if r.n == 0 then
+		ns.Print("no pacing incidents recorded")
+		return
+	end
+	n = math.min(n or 10, r.n)
+	ns.Print(("last %d pacing incident(s):"):format(n))
+	for k = 0, n - 1 do
+		local idx = ((r.i - 1 - k) % r.cap) + 1
+		local e = r[idx]
+		if e then
+			ns.Print("  " .. ns.sendPacing:formatEntry(e))
+		end
+	end
+end
+
 ns.RegisterCommand("stats", function(arg)
 	arg = arg and ns.Util.trim(arg) or ""
 	offHint()
 	if arg == "reset" then
 		resetStore()
+		local slow = ns.sendPacing.slow
+		slow.n, slow.i = 0, 0
+		wipe(ns.sendPacing.lastLogAt)
 		ns.Print("stats reset")
 		return
 	end
 	local section, rest = arg:match("^(%S*)%s*(.-)$")
 	if section == "last" then
 		printLast(tonumber(rest))
+		return
+	end
+	if section == "slow" then
+		printSlow(tonumber(rest))
 		return
 	end
 	if section ~= "" and SECTIONS[section] then
@@ -539,7 +573,7 @@ ns.RegisterCommand("stats", function(arg)
 		ns.Print("unknown stats section '" .. section .. "'")
 	end
 	printSummary()
-end, "Show traffic statistics; sections: mediums sizes timing cache errors queue last [n] | 'reset'")
+end, "Show traffic statistics; sections: mediums sizes timing cache errors queue last [n] slow [n] | 'reset'")
 
 -- /factionrp mem ---------------------------------------------------------------
 -- Memory diagnostics. GetAddOnMemoryUsage is a cached counter, so every read
@@ -577,6 +611,9 @@ local function printCensus()
 		ns.Print(("  bnet peers %d conf / %d probing / %d ignored | blocked senders %d"):format(
 			conf, probing, ignored, mapSize(comms.rejectedSenders)))
 	end
+	ns.Print(("  ctl tracked %d | pacing incidents %d/%d"):format(
+		mapSize(ns.sendPacing.ctlInFlight), ns.sendPacing.slow.n,
+		ns.sendPacing.slow.cap))
 	if ns.cache then
 		ns.Print(("  cache entries %d"):format(ns.cache:count()))
 	end
