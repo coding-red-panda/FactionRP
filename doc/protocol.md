@@ -176,9 +176,32 @@ Every outbound chunk — data or control — queues through a paced send queue:
 - **Legacy mode**: setting `SEND_BUCKET_ENABLED = false` restores the old
   fixed-rate limiter, `C.SEND_RATE` chunks per second released on a
   `C.SEND_INTERVAL` tick.
+- **CTL pressure pacing**: because Blizzard's real allowance is not
+  queryable, `SendPacing` treats ChatThrottleLib congestion as the cooperative
+  pressure signal. It passively samples queued bytes, blocked pipes,
+  time-smoothed throughput, and bypass traffic without calling or hooking CTL.
+  FRP-owned pipes are accounted separately from external traffic so an
+  ordinary burst does not look like someone else's backlog. Chomp completion
+  callbacks also measure handoff-to-wire latency and stamp wire completion
+  metadata.
+- **Adaptive rate**: pressure scales budget refill linearly down to
+  `SEND_BUCKET_MIN_REFILL` (one chunk every two seconds) and the usable burst
+  down from 9 toward 1. High external pressure hard-holds release for at most
+  `CTL_HOLD_MAX` seconds (including active CTL throttling), then the sender
+  resumes at the scaled floor rather than stalling forever. Recovery is
+  gradual over `CTL_RECOVERY_SECONDS`.
+  Legacy mode honors the same hard hold but keeps its fixed rate.
 - **Bound**: `C.SEND_QUEUE_CAP` chunks. A *leg* (one message to one
   destination) that cannot fit entirely is dropped whole — partial legs only
   produce guaranteed-incomplete messages downstream.
+
+Pressure incidents go into a bounded 200-entry ring: scaling and hard-hold
+transitions, inferred CTL throttle episodes, non-success send results, queue
+backlogs, whole-leg drops, and observer degradation if a future CTL layout no
+longer matches the probe. The ring stores structured fields only and formats
+entries for `/frp stats slow [n]` or the debug UI on demand. Request and
+About deadlines add the current queue drain estimate plus a bounded CTL delay
+margin, and response timers use callback wire time when it is known.
 
 ## The FRP1 control channel
 
@@ -713,8 +736,8 @@ envelope stamp picks the dialect deterministically, no probing. The
 server bounds the payload before offering (`ABOUT_MAX_RAW` serialized,
 `ABOUT_MAX_ENCODED` on the wire); the `AO` advertisement lets the
 requester reject oversized Abouts before granting, and the same number
-drives the loading deadline (local queue depth at the active sustained rate,
-plus expected chunks at the conservative peer rate, plus `ABOUT_STALL`).
+drives the loading deadline (the pressure-aware local drain estimate, plus
+expected chunks at the conservative peer rate, plus `ABOUT_STALL`).
 `ABOUT_TIMEOUT` bounds the whole exchange,
 `ABOUT_COOLDOWN` rate-limits button presses, and `ABOUT_SOURCE_*` tracks
 which peer served the profile so the About pull can prefer them.

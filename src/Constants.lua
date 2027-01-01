@@ -77,6 +77,24 @@ C.SEND_BUCKET_CAP = 10
 C.SEND_BUCKET_REFILL = 1
 C.SEND_BUCKET_RESERVE = 1
 
+-- CTL pressure pacing. The sampler is read-only. Pressure scales refill and
+-- burst down to a one-message floor, with short hard holds for external load.
+C.SEND_BUCKET_MIN_REFILL = 0.5
+C.CTL_SAMPLE_INTERVAL = 0.5
+C.CTL_PRESSURE_BUSY = 0.7
+C.CTL_PRESSURE_SCALE = 0.45
+C.CTL_PRESSURE_CLEAR = 0.3
+C.CTL_PRESSURE_IDLE = 0.05
+C.CTL_BUSY_SECONDS = 2
+C.CTL_RATE_WINDOW = 4
+C.CTL_HOLD_MAX = 3
+C.CTL_RECOVERY_SECONDS = 6
+C.CTL_SCAN_MESSAGE_CAP = 512
+C.CTL_SLOWLOG_CAP = 200
+C.CTL_BACKLOG_DEPTH = 64
+C.CTL_BACKLOG_DWELL = 4
+C.CTL_WIRE_GRACE = 5
+
 -- Cap on the reusable send-descriptor pool; sends beyond it just allocate.
 C.POOL_SEND_DESC = 256
 
@@ -112,9 +130,9 @@ C.ABOUT_SUBJECT = "_frpabout"
 
 -- Seconds a partial multi-chunk message is kept before discard, measured
 -- from its first chunk. Must exceed the sender's worst-case drain at the
--- active sustained rate: the largest legit leg is the About data payload,
--- ~150 chunks.
-C.REASSEMBLY_TIMEOUT = 180
+-- minimum pressure-aware rate: the largest legit leg is the About data
+-- payload, ~150 chunks.
+C.REASSEMBLY_TIMEOUT = 330
 
 -- Bounds on inbound chunk streams. No legit send should
 -- come even close to these.

@@ -22,7 +22,7 @@ local function noteRestrictedResponses()
 		return
 	end
 	for _, request in pairs(ns.broadcast.requests) do
-		if request.state == "contact" and request.sentAt then
+		if request.state == "contact" and (request.sentAt or request.handoffAt) then
 			request.responseRestricted = true
 		end
 	end
@@ -478,31 +478,41 @@ function Comms:queueDepth()
 	return q.tail - q.head + 1
 end
 
---- Accrue send budget by elapsed time, capped at the per-prefix allowance.
-function Comms:updateSendBudget()
+--- Accrue send budget by elapsed time, capped at the active allowance.
+function Comms:updateSendBudget(refill, cap)
 	local now = GetTime()
-	self.sendBudget = math.min(C.SEND_BUCKET_CAP,
-		self.sendBudget + (now - self.sendBudgetAt) * C.SEND_BUCKET_REFILL)
+	refill = refill or C.SEND_BUCKET_REFILL
+	cap = cap or C.SEND_BUCKET_CAP
+	self.sendBudget = math.min(cap,
+		self.sendBudget + (now - self.sendBudgetAt) * refill)
 	self.sendBudgetAt = now
 end
 
 --- Current usable send budget in whole-and-fractional messages.
 function Comms:wireBudget()
-	self:updateSendBudget()
+	local refill, cap = ns.sendPacing:currentPolicy()
+	self:updateSendBudget(refill, cap)
 	return usableSendBudget(self.sendBudget)
 end
 
 --- Sustained drain rate for queue-wait estimates in the active send mode.
 function Comms:sustainedSendRate()
 	if C.SEND_BUCKET_ENABLED then
-		return C.SEND_BUCKET_REFILL
+		return ns.sendPacing.refill
 	end
 	return C.SEND_RATE
 end
 
 --- Conservative sustained rate for a peer that may use either send mode.
 function Comms:peerSustainedSendRate()
-	return math.min(C.SEND_RATE, C.SEND_BUCKET_REFILL)
+	return math.min(C.SEND_RATE, C.SEND_BUCKET_MIN_REFILL)
+end
+
+--- Estimated local queue drain plus bounded CTL congestion delay.
+function Comms:outboundDelayEstimate(extraChunks)
+	local rate = math.max(self:sustainedSendRate(), 0.1)
+	local wait = (self:queueDepth() + (extraChunks or 0)) / rate
+	return wait + ns.sendPacing:delayMargin()
 end
 
 --- Queue a send descriptor for paced delivery.
@@ -543,7 +553,7 @@ function Comms:sendDescriptor(desc)
 		return
 	end
 
-	if request and not request.sentAt and request.sendDeadline
+	if request and not request.handoffAt and request.sendDeadline
 		and GetTime() > request.sendDeadline
 	then
 		request.sendFailed = true
@@ -589,8 +599,7 @@ function Comms:sendDescriptor(desc)
 	end
 
 	if request and desc.contactLast then
-		request.sentAt = GetTime()
-		request.at = request.sentAt
+		request.handoffAt = GetTime()
 	end
 
 	local prefix = desc.prefix or self.prefix
@@ -601,29 +610,41 @@ function Comms:sendDescriptor(desc)
 				desc.kind .. " " .. tostring(desc.target))
 		end
 	end
+
+	local pacing = ns.sendPacing
+	local seq = pacing:trackHandoff(text, desc)
+	desc.ctlSeq = seq
 	if desc.mode == "bnet" then
 		-- BNet sends share ChatThrottleLib's queue via Chomp.
-		AddOn_Chomp.BNSendGameData(desc.target, prefix, text, "LOW")
+		AddOn_Chomp.BNSendGameData(desc.target, prefix, text, "LOW",
+			nil, pacing.ctlCallback, seq)
 		return true
 	end
 	-- Chomp coalesces our sends into ChatThrottleLib's global queues. Raw
 	-- SendAddonMessage bursts can stall other addons' CHANNEL sends
 	-- (TRP3's unthrottled C_SCAN map-scan requests, notably).
-	AddOn_Chomp.SendAddonMessage(prefix, text, desc.kind, desc.target, "LOW")
+	AddOn_Chomp.SendAddonMessage(prefix, text, desc.kind, desc.target,
+		"LOW", nil, pacing.ctlCallback, seq)
 	return true
 end
 
---- Release queued sends through the active outbound limiter. The bucket
---- mode mirrors the per-prefix allowance; legacy mode releases SEND_RATE
---- chunks/second. The 1e-6 tolerance absorbs float accrual.
+--- Release queued sends through the active outbound limiter. Bucket mode uses
+--- the pressure-scaled allowance. Legacy mode releases SEND_RATE chunks/second.
+--- The 1e-6 tolerance absorbs float accrual.
 function Comms:flushQueue()
 	self:updateActivityState()
 	if ns.about then
 		ns.about:tick()
 	end
 	local useBucket = C.SEND_BUCKET_ENABLED
+	local now = GetTime()
+	local q = self.queue
+	local depth = q.tail - q.head + 1
+	local first = q[q.head]
+	local oldestDwell = first and now - first.enqueuedAt or 0
+	local mayRelease, refill, cap = ns.sendPacing:update(now, depth, oldestDwell)
 	if useBucket then
-		self:updateSendBudget()
+		self:updateSendBudget(refill, cap)
 	end
 	-- Hold all sends while restricted; the queue drains after. On entry,
 	-- drop partial inbound buffers: their missing chunks can never arrive.
@@ -640,10 +661,12 @@ function Comms:flushQueue()
 	if not ns.Util.canWeUse(UnitGUID("player")) then
 		return
 	end
-	local q = self.queue
 	local head = q.head
 	if not useBucket then
 		self.sendCredit = math.min(self.sendCredit + C.SEND_RATE * C.SEND_INTERVAL, math.max(C.SEND_RATE, 1))
+	end
+	if not mayRelease then
+		return
 	end
 	local sent = 0
 	while (useBucket and usableSendBudget(self.sendBudget) >= (1 - 1e-6))
@@ -668,6 +691,9 @@ function Comms:flushQueue()
 		-- the normal error channel, then keep draining.
 		local ok, handedOff = pcall(self.sendDescriptor, self, desc)
 		if not ok then
+			if desc.ctlSeq then
+				ns.sendPacing:untrack(desc.ctlSeq)
+			end
 			geterrorhandler()(handedOff)
 		end
 		self.descRelease(desc)
@@ -744,6 +770,15 @@ local function legFits(comms, n)
 	return comms:queueDepth() + n <= C.SEND_QUEUE_CAP
 end
 
+--- Report a whole-leg queue rejection through stats and the pacing log.
+local function rejectLeg(comms, n)
+	if ns.statsError then
+		ns.statsError("send_queue_drop")
+	end
+	ns.sendPacing:noteQueueDrop(n, comms:queueDepth())
+	return false
+end
+
 --- @return number|false Chunk count queued, or false when the whole leg was
 ---   dropped for capacity. Callers must not mark work as sent on false.
 function Comms:sendChunksAddon(chunks, kind, target, meta)
@@ -753,10 +788,7 @@ function Comms:sendChunksAddon(chunks, kind, target, meta)
 
 	local n = #chunks
 	if not legFits(self, n) then
-		if ns.statsError then
-			ns.statsError("send_queue_drop")
-		end
-		return false
+		return rejectLeg(self, n)
 	end
 	local bytes, startedAt = 0, GetTime()
 	for i = 1, n do
@@ -782,10 +814,7 @@ function Comms:sendChunksChannel(chunks, channelName, meta)
 
 	local n = #chunks
 	if not legFits(self, n) then
-		if ns.statsError then
-			ns.statsError("send_queue_drop")
-		end
-		return false
+		return rejectLeg(self, n)
 	end
 	local bytes, startedAt = 0, GetTime()
 	for i = 1, n do
@@ -810,10 +839,7 @@ function Comms:sendChunksBNet(chunks, gameAccountID, meta)
 	end
 	local n = #chunks
 	if not legFits(self, n) then
-		if ns.statsError then
-			ns.statsError("send_queue_drop")
-		end
-		return false
+		return rejectLeg(self, n)
 	end
 	local bytes, startedAt = 0, GetTime()
 	for i = 1, n do

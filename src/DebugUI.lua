@@ -228,7 +228,7 @@ function UI:build()
 
 	local f = CreateFrame("Frame", "FactionRPDebugFrame", UIParent,
 		"BackdropTemplate")
-	f:SetSize(920, 560)
+	f:SetSize(920, 690)
 	f:SetPoint("CENTER")
 	f:SetMovable(true)
 	f:EnableMouse(true)
@@ -349,6 +349,7 @@ function UI:build()
 
 	-- Log sink under the category column: ns.Print lands here while open.
 	self.logView = makeViewer(f, "log", 12, -310, 270, 226)
+	self.pacingView = makeViewer(f, "send pacing", 12, -560, 888, 100)
 
 	f:SetScript("OnShow", function()
 		self:refresh()
@@ -392,6 +393,12 @@ function UI:refresh()
 		self.relayText:SetText(table.concat(relayLines(b), "\n"))
 	end
 	self.statsText:SetText(statsLine())
+	local pacingText = ns.sendPacing:statusLine() .. "\n"
+		.. ns.sendPacing:slowLogText(C.CTL_SLOWLOG_CAP)
+	if pacingText ~= self._pacingShown then
+		self._pacingShown = pacingText
+		self.pacingView:SetText(pacingText)
+	end
 
 	local run = ns.selfxRun
 	if not run then

@@ -555,13 +555,17 @@ function Broadcast:tick()
 	-- for stranger subjects; everything else drops to the subject cooldown.
 	local pump = false
 	for guid, req in pairs(self.requests) do
-		if restricted and req.state == "contact" and req.sentAt then
+		if restricted and req.state == "contact" and (req.sentAt or req.handoffAt) then
 			req.responseRestricted = true
 		end
 
+		local responseAt = req.sentAt
+		if not responseAt and req.handoffAt then
+			responseAt = req.handoffAt + C.CTL_WIRE_GRACE
+		end
 		if req.state == "contact"
 			and (req.sendFailed
-				or now > (req.sentAt and (req.sentAt + C.REQ_CONTACT_TIMEOUT)
+				or now > (responseAt and (responseAt + C.REQ_CONTACT_TIMEOUT)
 					or req.sendDeadline or (req.at + C.REQ_CONTACT_TIMEOUT)))
 
 		then
@@ -611,9 +615,8 @@ function Broadcast:tick()
 			if streamTotal then
 				req.jitter = req.jitter or (1 + math.random() * C.REQ_DATA_JITTER_PCT)
 				local peerRate = comms:peerSustainedSendRate()
-				local queueRate = comms:sustainedSendRate()
 				deadline = req.at + (streamTotal / peerRate) * req.jitter
-					+ comms:queueDepth() / queueRate + C.REQ_DATA_STALL
+					+ comms:outboundDelayEstimate() + C.REQ_DATA_STALL
 			end
 			if stalled or now > deadline then
 				-- The serve stalled or died; drop the sender's partial
@@ -1075,7 +1078,7 @@ function Broadcast:issueRequest(guid, unitID, now)
 		state = "contact", at = now, unitID = unitID,
 		medium = contact.medium, target = contact.target,
 		sendDeadline = now + C.REQ_CONTACT_TIMEOUT
-			+ comms:queueDepth() / comms:sustainedSendRate(),
+			+ comms:outboundDelayEstimate(),
 		participants = {},
 	}
 
@@ -2487,6 +2490,20 @@ local function key(unitID, profileID)
 	return Util.normalizeUnitName(unitID) .. "|" .. profileID
 end
 
+--- Clock for timeout math: wire time when known, otherwise handoff plus grace.
+local function wireClock(frame)
+	if not frame then
+		return nil
+	end
+	return frame.wireAt or (frame.sentAt and frame.sentAt + C.CTL_WIRE_GRACE)
+end
+
+--- Static pressure-aware deadline for a queued About control leg.
+local function stampDispatchDeadline(request)
+	request.dispatchDeadline = GetTime() + C.ABOUT_STALL
+		+ ns.comms:outboundDelayEstimate()
+end
+
 --- Freshness TTL for a pulled About, scaled by its advertised encoded
 --- size: cheap payloads re-pull sooner, expensive ones suppress longer.
 local function aboutCacheTTL(encodedLen)
@@ -2817,7 +2834,10 @@ function About:query(request, route)
 	request.queryFrame = self:queue("AQ",
 		{ id = request.id, unitID = request.unitID, pid = request.profileID },
 		route, request)
-	
+	if request.queryFrame then
+		stampDispatchDeadline(request)
+	end
+
 	if ns.debugAbout then
 		ns.debugAbout(request.queryFrame and "request queued" or "request not queued", request.id,
 			request.unitID .. " -> " .. route.medium .. " " .. tostring(route.target))
@@ -2847,6 +2867,7 @@ function About:pumpDiscovery(request, now)
 
 	request.route, request.queryFrame = route, frame
 	request.phase, request.queuedAt = "discovering", now
+	stampDispatchDeadline(request)
 	ns.broadcast.lastChannelReqAt = now
 	
 	if ns.debugAbout then
@@ -2986,16 +3007,19 @@ function About:checkRequestTimeout(request, now)
 		return true
 	end
 
-	if not frame.sentAt and now - request.queuedAt > C.ABOUT_STALL then
+	local frameClock = wireClock(frame)
+	if not frame.sentAt
+		and now > (request.dispatchDeadline or request.queuedAt + C.ABOUT_STALL)
+	then
 		self:finish("timeout")
 
-	elseif request.phase == "searching" and frame.sentAt and now - frame.sentAt > C.REQ_CONTACT_TIMEOUT then
+	elseif request.phase == "searching" and frameClock and now - frameClock > C.REQ_CONTACT_TIMEOUT then
 		-- A holder's silence says nothing about other holders. Sample the
 		-- next contact; the channel broadcast stays the cold-start answer
 		-- for a mesh with nothing left to ask.
 		self:dropContact(request, "no-response", now)
 
-	elseif request.phase == "discovering" and frame.sentAt and now - frame.sentAt > C.ABOUT_STALL then
+	elseif request.phase == "discovering" and frameClock and now - frameClock > C.ABOUT_STALL then
 		self:finish(request.failureReason == "no-contact" and "no-response" or (request.failureReason or "no-response"))
 	elseif request.phase == "loading" then
 		-- Chunk-level liveness: the D leg reassembles silently, so stall on
@@ -3004,7 +3028,7 @@ function About:checkRequestTimeout(request, now)
 		-- the grant dispatch itself (same shape as the profile exchange).
 		local lastChunk = ns.comms.lastChunkFrom[
 			ns.comms:senderKeyFor(request.route.medium, request.route.target)]
-		local grantAt = request.grantFrame.sentAt or request.queuedAt
+		local grantAt = wireClock(request.grantFrame) or request.queuedAt
 		local activity = (lastChunk and lastChunk > grantAt) and lastChunk or grantAt
 		if now > (request.loadUntil or request.deadline)
 			or now - activity > C.ABOUT_STALL
@@ -3023,12 +3047,13 @@ end
 
 function About:checkServeTimeout(serve, now)
 
-	if serve.frame and serve.frame.sentAt then
-		serve.lastAt = serve.frame.sentAt
+	local serveClock = wireClock(serve.frame)
+	if serveClock then
+		serve.lastAt = serveClock
 	end
 
 	if now > serve.deadline or not self:routeLive(serve.route)
-		or now - (serve.lastAt or serve.offerFrame.sentAt or serve.offeredAt) > C.ABOUT_STALL
+		or now - (serve.lastAt or wireClock(serve.offerFrame) or serve.offeredAt) > C.ABOUT_STALL
 	then
 		if ns.debugAbout then
 			ns.debugAbout("serve stopped", serve.id, "timeout or contact unavailable")
@@ -3265,7 +3290,7 @@ function About:onMessage(ctl, msg, context)
 		-- remote chunks at the conservative peer rate, plus a stall grace.
 		local expectedChunks = math.ceil((encodedLen + C.ABOUT_ENVELOPE_OVERHEAD) / C.CHUNK_SIZE)
 		request.loadUntil = GetTime()
-			+ ns.comms:queueDepth() / ns.comms:sustainedSendRate()
+			+ ns.comms:outboundDelayEstimate()
 			+ expectedChunks / ns.comms:peerSustainedSendRate()
 			+ C.ABOUT_STALL
 
@@ -3277,6 +3302,8 @@ function About:onMessage(ctl, msg, context)
 		request.grantFrame = self:queue("AG", { id = id }, route, request)
 		if not request.grantFrame then
 			self:finish("busy")
+		else
+			stampDispatchDeadline(request)
 		end
 
 		self:notify()
