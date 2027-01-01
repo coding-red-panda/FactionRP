@@ -278,9 +278,24 @@ wrapper TRP3 ships, vendored here along with its dependencies — on the `LOW`
 priority queue. This coalesces our outbound traffic into the same global
 throttle queues every addon shares, so FactionRP cannot starve another
 addon's sends (notably TRP3's unthrottled map-scan `C_SCAN` requests, which are
-sensitive to chat-frame send backoff — see issue #1). The comm channel join is
-also idempotent: it is skipped when we are already in the channel, since every
-join fires channel-list churn that other addons' channel bookkeeping reacts to.
+sensitive to chat-frame send backoff — see issue #1).
+
+Because the real server allowance is not queryable, ChatThrottleLib pressure is
+the pacing signal. `src/SendPacing.lua` passively reads CTL's queued bytes,
+blocked pipes, time-smoothed throughput, and bypass counters without calling
+or hooking the library, while Chomp completion callbacks measure our own
+handoff-to-wire latency. External congestion first scales the refill and usable burst down,
+then hard-holds release for at most `CTL_HOLD_MAX` seconds when pressure
+or active throttling is high. Sends never stall indefinitely: after the hold
+they resume at the pressure-scaled rate, bottoming out at one chunk every two
+seconds. Recovery is gradual so a clearing queue does not immediately receive
+a fresh full burst. Queue deadlines use the same pressure estimate, and the
+worst-case reassembly timeout covers a maximum-size About drain at that floor
+rate.
+
+The comm channel join is also idempotent: it is skipped when we are already in
+the channel, since every join fires channel-list churn that other addons'
+channel bookkeeping reacts to.
 
 ### Community relays
 
@@ -395,7 +410,7 @@ Running the base command with no (or an unrecognised) sub-command prints the usa
   lists pins. Only sends while the `targets` category (or `all`) is on.
 * `/factionrp stats [section]` — Show collected traffic statistics (requires
   the `stats` category). Sections: `mediums`, `sizes`, `timing`, `cache`,
-  `errors`, `queue`, `last [n]`; `reset` zeroes everything.
+  `errors`, `queue`, `last [n]`, `slow [n]`; `reset` zeroes everything.
 * `/factionrp codec` — Verify the wire codec against known-answer vectors
   produced by the previous implementation (raw-deflate format, channel
   escape byte-identity, pre-change payload decode, round-trip, payload
@@ -461,6 +476,12 @@ cannot grow memory):
   whole — never individual chunks, which would guarantee an incomplete
   message at the far end. Dropped legs are counted as `send_queue_drop`
   under `/frp stats errors`.
+* Send-pacing incidents are always recorded in a separate 200-entry ring,
+  independent of the optional statistics collectors: CTL pressure holds and
+  recovery, inferred throttle episodes, non-success send results, queue
+  backlogs, and whole-leg drops. Inspect them with `/frp stats slow [n]`
+  or the debug UI's send-pacing pane. Entries are structured numbers and
+  state labels; formatting only happens when displayed.
 
 `/frp stats` prints a summary; the sections drill into each area. The same
 data is available programmatically via `ns.Stats.snapshot()`.

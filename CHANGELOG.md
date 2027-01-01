@@ -6,6 +6,14 @@
 - Chomp is now embedded (with ChatThrottleLib and CallbackHandler-1.0), so
   throttled sends no longer depend on another add-on shipping it. The raw
   `SendAddonMessage`/`SendGameData` fallbacks are gone with it.
+- Added adaptive ChatThrottleLib pressure pacing. FRP now passively watches
+  CTL congestion and wire-completion latency, scales its burst/refill down to
+  a one-chunk-per-two-seconds floor, briefly hard-holds for heavy external
+  pressure or throttling, and recovers gradually instead of dumping a fresh
+  burst.
+- Added a 200-entry send-pacing incident ring, visible in the debug UI and
+  through `/frp stats slow [n]`. It records pressure transitions, inferred
+  throttle episodes, failed send results, queue backlogs, and whole-leg drops.
 - `/frp seentest [records]` self-tests the db.seen cap end-to-end on
   synthetic records (db.seen is never touched: same-frame no-touch
   brackets on every synchronous probe, plus a leak fingerprint at
@@ -18,6 +26,9 @@
 ### Changed
 - Updated prefix from `FactionRP` to `FRP` to reduce wire overhead.
   This *will* break compatibility with older versions. Update your shit. :gun:
+- Request and About deadlines now account for pressure-aware queue drain and
+  use CTL callback wire time when known. The worst-case reassembly timeout is
+  now 330 seconds to cover a maximum-size About leg at the pacing floor.
 - FRP now has a bucket capacity of ~10msg/s which it tracks independently,
   that will allow smaller profiles to send faster and help bound FRP's send
   rate so it's less likely to be throttled.

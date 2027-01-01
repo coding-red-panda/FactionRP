@@ -42,6 +42,7 @@ src\Serializer.lua
 src\Dialects.lua
 
 # --- Transport (Phase 5) ---
+src\SendPacing.lua
 src\Comms.lua
 
 # --- Gossip engine (Phase 6) ---
